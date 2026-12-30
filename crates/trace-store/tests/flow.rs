@@ -106,3 +106,59 @@ fn reopen() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn create_new_and_open_existing_protect_file_integrity() {
+    let path = std::env::temp_dir().join(format!(
+        "trace-vault-p1-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let p = path.to_str().unwrap();
+
+    // 不存在的文件拒绝解锁，且不能悄悄创建空文件
+    assert!(Store::open_existing(p, "k1").is_err());
+    assert!(!path.exists());
+
+    // 显式新建加密库：为空库，修订号 0，禁止自动灌入数据
+    let a = load("A");
+    assert_eq!(a.summary.owner, "A");
+    assert_eq!(a.summary.row_count, 4);
+    assert_eq!(a.summary.inflow_count, 1);
+    assert_eq!(a.summary.inflow_total, 100_000_000);
+    assert_eq!(a.summary.outflow_count, 3);
+    assert_eq!(a.summary.outflow_total, 100_000_000);
+    {
+        let mut s = Store::create_new(p, "vault-secret").unwrap();
+        assert_eq!(s.revision().unwrap(), 0);
+        assert!(s.rows().unwrap().is_empty());
+        assert!(s.batches().unwrap().is_empty());
+        s.add(&a).unwrap();
+        assert_eq!(s.revision().unwrap(), 1);
+        assert!(s.has_batch(&a.hash).unwrap());
+    }
+
+    let original_bytes = std::fs::read(&path).unwrap();
+    assert!(!original_bytes.starts_with(b"SQLite format"));
+
+    // 已有文件拒绝重复新建，且原文件字节保持不变
+    assert!(Store::create_new(p, "other-secret").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+
+    // 错误口令解锁拒绝，且原文件字节保持不变
+    assert!(Store::open_existing(p, "wrong-secret").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+
+    // 正确口令解锁成功且数据与批次记录完整
+    {
+        let s = Store::open_existing(p, "vault-secret").unwrap();
+        assert_eq!(s.revision().unwrap(), 1);
+        assert_eq!(s.batches().unwrap().len(), 1);
+        assert_eq!(s.rows().unwrap().len(), 4);
+    }
+
+    std::fs::remove_file(path).unwrap();
+}

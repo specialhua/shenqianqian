@@ -2,7 +2,7 @@ use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
 use chrono::{NaiveDate, NaiveTime};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, io::Cursor, path::Path};
-use trace_core::{cents, named, Row};
+use trace_core::{cents, named, yuan, Row};
 pub type Res<T> = Result<T, String>;
 pub const META: [&str; 13] = [
     "格式版本",
@@ -35,10 +35,69 @@ pub const HEAD: [&str; 14] = [
     "页内序号",
     "核验状态",
 ];
+#[derive(Clone, Debug)]
 pub struct Batch {
     pub hash: String,
     pub meta: String,
     pub rows: Vec<Row>,
+    pub summary: BatchSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchSummary {
+    pub hash: String,
+    pub owner: String,
+    pub owner_name: String,
+    pub declared_period: String,
+    pub actual_period: String,
+    pub row_count: usize,
+    pub inflow_count: usize,
+    pub inflow_total: i128,
+    pub outflow_count: usize,
+    pub outflow_total: i128,
+    pub first_balance: Option<i64>,
+    pub last_balance: Option<i64>,
+}
+
+impl BatchSummary {
+    pub fn format_preview(&self, duplicate_in_db: bool) -> String {
+        let dup = if duplicate_in_db {
+            "【提示：当前工作库已存在相同文件摘要，确认写入不会重复入库】\n"
+        } else {
+            ""
+        };
+        let bal = match (self.first_balance, self.last_balance) {
+            (Some(a), Some(b)) => format!("{} 元 → {} 元", yuan(a.into()), yuan(b.into())),
+            (Some(a), None) => format!("{} 元 → 未知", yuan(a.into())),
+            (None, Some(b)) => format!("未知 → {} 元", yuan(b.into())),
+            (None, None) => "未提供".into(),
+        };
+        format!(
+            "{dup}【导入前预检（尚未写入数据库）】\n\
+             本方账簿：{}（{}）\n\
+             声明期间：{}  |  流水实际期间：{}\n\
+             有效行数：{} 行  |  异常：无\n\
+             收入合计：{} 笔，{} 元\n\
+             支出合计：{} 笔，{} 元\n\
+             首尾交易后余额：{bal}\n\
+             文件摘要 (SHA-256)：{}\n\
+             请核对上述信息后点击「确认写入」，或点击「取消导入」（取消无任何写入）。",
+            self.owner,
+            if self.owner_name.is_empty() {
+                "户名未填"
+            } else {
+                &self.owner_name
+            },
+            self.declared_period,
+            self.actual_period,
+            self.row_count,
+            self.inflow_count,
+            yuan(self.inflow_total),
+            self.outflow_count,
+            yuan(self.outflow_total),
+            self.hash,
+        )
+    }
 }
 fn cell(d: Option<&Data>) -> Res<String> {
     match d {
@@ -320,9 +379,55 @@ pub fn read(path: &Path, legacy: bool) -> Res<Batch> {
     if rows.is_empty() {
         return Err("没有可读取的记录".into());
     }
+    let mut inflow_count = 0usize;
+    let mut inflow_total = 0i128;
+    let mut outflow_count = 0usize;
+    let mut outflow_total = 0i128;
+    for r in &rows {
+        if r.dst == r.owner {
+            inflow_count += 1;
+            inflow_total += i128::from(r.amount);
+        } else {
+            outflow_count += 1;
+            outflow_total += i128::from(r.amount);
+        }
+    }
+    let declared_period = {
+        let start = meta.get("查询起日").map(String::as_str).unwrap_or("");
+        let end = meta.get("查询止日").map(String::as_str).unwrap_or("");
+        if start.is_empty() && end.is_empty() {
+            "未声明".into()
+        } else {
+            format!(
+                "{} ~ {}",
+                if start.is_empty() { "未知" } else { start },
+                if end.is_empty() { "未知" } else { end }
+            )
+        }
+    };
+    let actual_period = format!(
+        "{} ~ {}",
+        &rows.first().unwrap().stamp[..10],
+        &rows.last().unwrap().stamp[..10]
+    );
+    let summary = BatchSummary {
+        hash: hash.clone(),
+        owner: own.clone(),
+        owner_name: meta.get("本方户名").cloned().unwrap_or_default(),
+        declared_period,
+        actual_period,
+        row_count: rows.len(),
+        inflow_count,
+        inflow_total,
+        outflow_count,
+        outflow_total,
+        first_balance: rows.first().and_then(|r| r.after),
+        last_balance: rows.last().and_then(|r| r.after),
+    };
     Ok(Batch {
         hash,
         meta: format!("{meta:?}"),
         rows,
+        summary,
     })
 }

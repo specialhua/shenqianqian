@@ -330,6 +330,7 @@ pub fn run_crypto_selftest(out_path: &Path, fixture_a: &Path) -> Result<String, 
 }
 
 /// 校验关闭后的合成加密库副本（可用于第二台获准 UOS 设备验异机重开与错口令拒绝）。
+/// 按架构 7.3 节第 4 步，在临时隔离副本上执行重开与重跑核验，绝不回写源副本文件。
 pub fn verify_encrypted_copy(db_path: &Path) -> Result<String, String> {
     if !db_path.exists() {
         return Err(format!("文件不存在：{}", db_path.display()));
@@ -337,13 +338,30 @@ pub fn verify_encrypted_copy(db_path: &Path) -> Result<String, String> {
     let (size, hash) = sha256_file(db_path)?;
     assert_not_plaintext_sqlite(db_path)?;
 
-    let path_str = db_path.to_string_lossy().into_owned();
-    if Store::open(&path_str, WRONG_KEY).is_ok() {
+    let isolated = std::env::temp_dir().join(format!(
+        "shenqianqian-verify-copy-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::copy(db_path, &isolated).map_err(|e| format!("创建隔离核验副本失败：{e}"))?;
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(isolated.clone());
+
+    let path_str = isolated.to_string_lossy().into_owned();
+    if Store::open_existing(&path_str, WRONG_KEY).is_ok() {
         return Err("安全拦截：错误口令竟然打开了副本库！".into());
     }
 
-    let mut db =
-        Store::open(&path_str, SYNTHETIC_KEY).map_err(|e| format!("正确口令重开失败：{e}"))?;
+    let mut db = Store::open_existing(&path_str, SYNTHETIC_KEY)
+        .map_err(|e| format!("正确口令重开失败：{e}"))?;
     let cipher_ver = db
         .verify_integrity()
         .map_err(|e| format!("完整性校验失败：{e}"))?;
@@ -369,7 +387,7 @@ pub fn verify_encrypted_copy(db_path: &Path) -> Result<String, String> {
     }
 
     Ok(format!(
-        "【合成加密库副本校验：PASS】\n\
+        "【合成加密库副本校验：PASS（源副本只读未改动）】\n\
          文件路径：{}\n\
          文件大小：{}（{} 字节）\n\
          SHA-256：{hash}\n\
@@ -414,7 +432,13 @@ mod tests {
         let report = run_crypto_selftest(&out, &fixture_a).unwrap();
         assert!(report.contains("PASS"));
         assert!(report.contains("700000.00"));
+        let (_, hash_before) = sha256_file(&out).unwrap();
         let copy_report = verify_encrypted_copy(&out).unwrap();
+        let (_, hash_after) = sha256_file(&out).unwrap();
+        assert_eq!(
+            hash_before, hash_after,
+            "verify_encrypted_copy 不得回写源副本"
+        );
         assert!(copy_report.contains("副本校验：PASS"));
         let _ = std::fs::remove_file(&out);
     }

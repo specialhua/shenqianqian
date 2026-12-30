@@ -16,10 +16,10 @@
 
 | 部位 | ZIP 中已实现 | 仍需完成 |
 |---|---|---|
-| M0 · crates/trace-desktop/src/main.rs | Slint 1.12.1、winit-software、UOS XWayland 优先选型、随包中文字体、CPU 连线与箭头、可点节点和金额、证据区、P0 环境诊断与加密库自检、`uos20_arm64.deb` 打包；已在麒麟 990 UOS 20 Pro（glibc 2.28，125% 缩放）实测启动、中文字形、fcitx 中文候选框跟随、镜像逐笔确认、SQLCipher 4.6.1 加密自检与跨进程回归通过（详见 docs/p0-uos-verification.md） | 第二台 UOS 异机副本恢复、100/300 节点帧时待实测；窗口仍为内存演示，关闭清空 |
-| M1 · crates/trace-store/src/import.rs | calamine 0.31、固定字段调列、来源与日期检查、金额、方向和相邻余额勾稽、SHA-256 文件去重。标准输入只接已核行 | 逐行隔离、预览对账单、全量异常报告、来源真实性及完整性核实 |
+| M0 · crates/trace-desktop/src/main.rs | Slint 1.12.1、winit-software、UOS XWayland 优先选型、随包中文字体、CPU 连线与箭头、可点节点和金额、证据区、P0 环境诊断与只读隔离副本校验、`uos20_arm64.deb` 打包；已在麒麟 990 UOS 20 Pro（glibc 2.28，125% 缩放）实测启动、中文字形、fcitx 中文候选框跟随、镜像逐笔确认、SQLCipher 4.6.1 加密自检与跨进程回归通过（详见 docs/p0-uos-verification.md） | 第二台 UOS 异机副本恢复、100/300 节点帧时待实测；P1 新界面在 UOS 实机待实测 |
+| M1 · crates/trace-store/src/import.rs | calamine 0.31、固定字段调列、来源与日期检查、金额、方向和相邻余额勾稽、SHA-256 文件去重、导入前结构化预检摘要（本方/期间/行数/收支/余额/摘要）。标准输入只接已核行 | 逐行隔离、全量异常报告、来源真实性及完整性核实 |
 | M1/M2 · crates/trace-core/src/lib.rs | cents、mirrors、events、project、total、layout。按同日同向资金、双方相反账簿、同额生成候选，人工确认后只计一次。petgraph 分层 | 同方重报、跨日、手续费、身份有效期、复杂配对和回流避让。超过 20 节点停止绘图，当前样例布局不保证复杂图可读 |
-| M2/M3 · crates/trace-store/src/lib.rs 与 src/bin/ledger.rs | rusqlite 0.37 + bundled-sqlcipher，命令行可跨进程重开、确认、撤销、保存命名任务、重跑、删除批次 | 一个测试库只有一个范围。缺少项目隔离、任务编辑、结果快照差异、画布持久化和桌面解锁。删批次会清空运行摘要 |
+| M2/M3 · crates/trace-store/src/lib.rs、src/bin/ledger.rs 与 trace-desktop/src/worker.rs | rusqlite 0.37 + bundled-sqlcipher（UOS 交叉编译启用 vendored-openssl），库结构版本 v1（与初始 6 表兼容）；桌面端已保留内存演示并接入显式新建/解锁加密库（遮蔽口令、错钥不覆盖、新库不灌 A）、导入预检/取消、后台单写线程 `(db_id, revision, seq)`、锚点任务与批次删除，已验证与 ledger 输出逐字一致 | 一个测试库只有一个范围。缺少项目隔离、版本化迁移、任务编辑、结果快照差异和画布持久化。删批次会清空运行摘要 |
 | M4 · trace-core | forward 从观察锚点按时序找候选事件，限制 1 至 8 跳。bounds 计算单次支出区间，含小整数穷举测试 | 未做逐跳天数、完整账簿区间回放、缺口报告、全路径列举或金额归属界面 |
 | 验证与输出 | rust_xlsxwriter 生成测试工作簿。docs/preview.png 是实际软件离屏绘制结果，docs/verification.txt 为回归记录 | 业务导出 Excel、SVG、勾选疑点清单及脱敏日志均待实现。无网络接口 |
 

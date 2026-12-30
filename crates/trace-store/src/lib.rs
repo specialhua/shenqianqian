@@ -1,17 +1,36 @@
 pub mod import;
 use import::Batch;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
+use std::path::Path;
 use trace_core::{events, forward, mirrors, project, total, yuan, Event, Row};
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchRecord {
+    pub hash: String,
+    pub meta: String,
+    pub owner: String,
+    pub row_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskRecord {
+    pub name: String,
+    pub anchor: Option<String>,
+    pub hops: u32,
+}
+
 pub struct Store(Connection);
 impl Store {
-    pub fn open(path: &str, key: &str) -> Res<Self> {
+    fn init_conn(db: Connection, key: &str) -> Res<Self> {
         if key.is_empty() {
             return Err("需要独立库口令".into());
         }
-        let db = Connection::open(path)?;
         db.pragma_update(None, "key", key)?;
-        let _: String = db.query_row("PRAGMA cipher_version", [], |r| r.get(0))?;
+        let ver: String = db.query_row("PRAGMA cipher_version", [], |r| r.get(0))?;
+        if ver.trim().is_empty() {
+            return Err("未启用 SQLCipher 加密，拒绝打开".into());
+        }
         db.execute_batch("SELECT count(*) FROM sqlite_master; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;
  CREATE TABLE IF NOT EXISTS info(uid TEXT PRIMARY KEY,revision INTEGER,version INTEGER);
  INSERT INTO info SELECT lower(hex(randomblob(16))),0,1 WHERE NOT EXISTS(SELECT 1 FROM info);
@@ -22,6 +41,129 @@ impl Store {
  CREATE TABLE IF NOT EXISTS tasks(name TEXT PRIMARY KEY,anchor TEXT REFERENCES obs ON DELETE SET NULL,hops INT);
  CREATE TABLE IF NOT EXISTS runs(name TEXT,revision INT,n INT,PRIMARY KEY(name,revision));")?;
         Ok(Self(db))
+    }
+    pub fn open(path: &str, key: &str) -> Res<Self> {
+        if key.is_empty() {
+            return Err("需要独立库口令".into());
+        }
+        let db = Connection::open(path)?;
+        Self::init_conn(db, key)
+    }
+    /// 显式新建加密库：若目标文件已存在则拒绝，避免误覆盖已有工作库；绝不自动灌入任何测试数据。
+    pub fn create_new(path: &str, key: &str) -> Res<Self> {
+        if path.trim().is_empty() || path == ":memory:" {
+            return Err("请指定有效的加密库文件路径".into());
+        }
+        if key.is_empty() {
+            return Err("需要独立库口令".into());
+        }
+        let target = Path::new(path);
+        if target.exists() {
+            return Err("目标库文件已存在，请使用「解锁加密库」或更换路径".into());
+        }
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let db = Connection::open_with_flags(
+            target,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        match Self::init_conn(db, key) {
+            Ok(store) => Ok(store),
+            Err(err) => {
+                let _ = std::fs::remove_file(target);
+                Err(err)
+            }
+        }
+    }
+    /// 显式解锁已有加密库：文件不存在则报错，不创建新文件；口令错误时只读校验失败即退出，绝不覆盖原文件。
+    pub fn open_existing(path: &str, key: &str) -> Res<Self> {
+        if path.trim().is_empty() || path == ":memory:" {
+            return Err("请指定已有的加密库文件路径".into());
+        }
+        if key.is_empty() {
+            return Err("需要独立库口令".into());
+        }
+        let target = Path::new(path);
+        if !target.exists() {
+            return Err("目标加密库文件不存在，请检查路径或先点击「新建加密库」".into());
+        }
+        let db = Connection::open_with_flags(
+            target,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.pragma_update(None, "key", key)?;
+        let ver: String = db.query_row("PRAGMA cipher_version", [], |r| r.get(0))?;
+        if ver.trim().is_empty() {
+            return Err("未启用 SQLCipher 加密，拒绝打开".into());
+        }
+        // 在任何写操作之前先验证解密是否成功，确保错口令不触发任何写入或覆盖。
+        let _: i64 = db
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+            .map_err(|_| "口令错误或文件不是有效的加密工作库（原文件未被修改）")?;
+        let has_info: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='info'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_info != 1 {
+            return Err("该加密库缺少审钱钱基础表结构（原文件未被修改）".into());
+        }
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;",
+        )?;
+        Ok(Self(db))
+    }
+    pub fn db_id(&self) -> Res<String> {
+        Ok(self
+            .0
+            .query_row("SELECT uid FROM info LIMIT 1", [], |r| r.get(0))?)
+    }
+    pub fn revision(&self) -> Res<i64> {
+        Ok(self
+            .0
+            .query_row("SELECT revision FROM info LIMIT 1", [], |r| r.get(0))?)
+    }
+    pub fn has_batch(&self, hash: &str) -> Res<bool> {
+        let count: i64 =
+            self.0
+                .query_row("SELECT count(*) FROM batch WHERE hash=?", [hash], |r| {
+                    r.get(0)
+                })?;
+        Ok(count > 0)
+    }
+    pub fn batches(&self) -> Res<Vec<BatchRecord>> {
+        let mut q = self.0.prepare(
+            "SELECT b.hash, b.meta, COALESCE(min(o.owner), ''), count(o.id)
+             FROM batch b
+             LEFT JOIN obs o ON o.batch = b.hash
+             GROUP BY b.hash, b.meta
+             ORDER BY b.rowid ASC",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok(BatchRecord {
+                hash: r.get(0)?,
+                meta: r.get(1)?,
+                owner: r.get(2)?,
+                row_count: r.get::<_, i64>(3)? as usize,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+    pub fn tasks(&self) -> Res<Vec<TaskRecord>> {
+        let mut q = self
+            .0
+            .prepare("SELECT name, anchor, hops FROM tasks ORDER BY name ASC")?;
+        let rows = q.query_map([], |r| {
+            Ok(TaskRecord {
+                name: r.get(0)?,
+                anchor: r.get(1)?,
+                hops: r.get::<_, i64>(2)? as u32,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
     pub fn cipher_version(&self) -> Res<String> {
         let ver: String = self

@@ -1,12 +1,14 @@
-//! 后台单写线程：所有 XLSX 解析、加密库打开/新建/提交、镜像配对、任务保存重跑与批次删除
-//! 均在唯一的写线程内串行执行；所有请求与响应均携带 `(db_id, revision, seq)`，界面拒收过期响应。
+//! 后台单写线程：所有 XLSX 解析、加密库打开/新建/提交、多候选复核决定、撤销、
+//! 任务保存重跑与批次删除均在唯一的写线程内串行执行；所有请求与响应均携带
+//! `(db_id, revision, seq)`，界面拒收过期响应。
 
 use crate::probe;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use trace_core::{mirrors, yuan, Event};
-use trace_store::import::{read, Batch, BatchSummary};
+use trace_core::{yuan, Candidate, Decision, Event, ReviewKind, Row};
+use trace_store::import::{inspect, Batch, BatchSummary, ImportOutcome, QuarantinedRow};
 use trace_store::{report, BatchRecord, Store, TaskRecord};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,11 +38,107 @@ pub struct Snapshot {
     pub revision: i64,
     pub mode: DbMode,
     pub row_count: usize,
+    pub rows: Vec<Row>,
+    pub quarantined: Vec<QuarantinedRow>,
+    pub candidates: Vec<Candidate>,
+    pub decisions: Vec<Decision>,
     pub events: Vec<Event>,
     pub batches: Vec<BatchRecord>,
     pub tasks: Vec<TaskRecord>,
     pub first_inflow_row_id: Option<String>,
     pub last_batch_hash: Option<String>,
+}
+
+impl Snapshot {
+    pub fn format_candidate_panel(&self, selected_idx: usize) -> String {
+        if self.candidates.is_empty() {
+            let mut out = "当前没有未决的双方镜像或同方重报候选。".to_owned();
+            if !self.decisions.is_empty() {
+                out.push_str("\n\n已保存的复核决定（可点「撤销复核」撤销最近一条）：\n");
+                for (i, d) in self.decisions.iter().enumerate() {
+                    let tag = match d.kind {
+                        ReviewKind::Confirmed => "确认同一笔",
+                        ReviewKind::Distinct => "标为不同笔",
+                    };
+                    let reason = if d.reason.is_empty() {
+                        "（未填理由）"
+                    } else {
+                        d.reason.as_str()
+                    };
+                    out.push_str(&format!(
+                        "  {}. [{tag}] {} <-> {} | 理由：{reason}\n",
+                        i + 1,
+                        d.a,
+                        d.b
+                    ));
+                }
+            }
+            return out;
+        }
+        let idx = selected_idx.min(self.candidates.len() - 1);
+        let by_id: BTreeMap<&str, &Row> = self.rows.iter().map(|r| (r.id.as_str(), r)).collect();
+        let mut out = format!(
+            "【多候选并列复核】共 {} 组待核候选（当前选中第 {}/{} 组，严禁按文件顺序自动抢占）\n\
+             可点「上一对」「下一对」任选候选，填写复核理由后点「确认同一笔」或「标为不同笔」。\n\n",
+            self.candidates.len(),
+            idx + 1,
+            self.candidates.len()
+        );
+        for (i, c) in self.candidates.iter().enumerate() {
+            let marker = if i == idx { "▶ " } else { "  " };
+            let gap = if c.day_gap == 0 {
+                "同日".to_owned()
+            } else {
+                format!("跨{}日", c.day_gap)
+            };
+            if let (Some(a), Some(b)) = (by_id.get(c.a.as_str()), by_id.get(c.b.as_str())) {
+                out.push_str(&format!(
+                    "{marker}[#{} {} · {gap}] {} → {}  {} 元 ({})\n\
+                       行A：{}  {}  {}  [{}]\n\
+                       行B：{}  {}  {}  [{}]\n",
+                    i + 1,
+                    c.kind.label(),
+                    a.src,
+                    a.dst,
+                    yuan(a.amount.into()),
+                    a.currency,
+                    a.stamp,
+                    a.evidence,
+                    a.note,
+                    a.id,
+                    b.stamp,
+                    b.evidence,
+                    b.note,
+                    b.id,
+                ));
+            }
+        }
+        out
+    }
+
+    pub fn format_quarantine_panel(&self) -> String {
+        if self.quarantined.is_empty() {
+            return "当前工作库无隔离待核行。".into();
+        }
+        let mut out = format!(
+            "【隔离待核区】共 {} 条（保留原行与定位，未计入确定边与统计）\n",
+            self.quarantined.len()
+        );
+        for (i, q) in self.quarantined.iter().enumerate() {
+            out.push_str(&format!(
+                "{}. {}!第{}行 [{}] ({}) 原值=\"{}\" ：{}\n   原行快照：{}\n",
+                i + 1,
+                q.sheet,
+                q.line,
+                q.col,
+                q.code,
+                q.raw_value,
+                q.detail,
+                q.raw_line
+            ));
+        }
+        out
+    }
 }
 
 #[derive(Debug)]
@@ -72,11 +170,18 @@ pub enum Command {
         preview_seq: u64,
     },
     CancelImport,
-    ReviewCandidate,
-    ConfirmPair {
+    ReviewCandidates,
+    DecideCandidate {
+        a: String,
+        b: String,
+        kind: ReviewKind,
+        reason: String,
+    },
+    UndoDecision {
         a: String,
         b: String,
     },
+    ShowQuarantine,
     SaveTask {
         name: String,
         anchor: String,
@@ -110,7 +215,7 @@ pub enum ResponseBody {
     Updated {
         snapshot: Snapshot,
         message: String,
-        pending_pair: Option<(String, String)>,
+        review_mode: bool,
         task_events: Option<Vec<Event>>,
     },
     ImportPreviewed {
@@ -197,15 +302,23 @@ impl WorkerEngine {
             .find(|r| r.dst == r.owner)
             .or_else(|| rows.first())
             .map(|r| r.id.clone());
+        let quarantined = db.quarantined().map_err(|e| e.to_string())?;
+        let candidates = db.candidates().map_err(|e| e.to_string())?;
+        let decisions = db.decisions().map_err(|e| e.to_string())?;
         let events = db.view().map_err(|e| e.to_string())?;
         let batches = db.batches().map_err(|e| e.to_string())?;
         let last_batch_hash = batches.last().map(|b| b.hash.clone());
         let tasks = db.tasks().map_err(|e| e.to_string())?;
+        let row_count = rows.len();
         Ok(Snapshot {
             db_id,
             revision,
             mode: self.mode.clone(),
-            row_count: rows.len(),
+            row_count,
+            rows,
+            quarantined,
+            candidates,
+            decisions,
             events,
             batches,
             tasks,
@@ -265,7 +378,7 @@ impl WorkerEngine {
                 let mut msg =
                     "已切换至内存演示模式（关闭窗口即清空，仅用于合成样例体验）。".to_owned();
                 if auto_load_a {
-                    let b = read(&fixture_a, false)?;
+                    let b = trace_store::import::read(&fixture_a, false)?;
                     db.add(&b).map_err(|e| e.to_string())?;
                     msg = format!(
                         "内存演示模式：已自动加载合成样例 {}（{} 条观察）。\n\n{}",
@@ -280,7 +393,7 @@ impl WorkerEngine {
                 Ok(ResponseBody::Updated {
                     snapshot,
                     message: msg,
-                    pending_pair: None,
+                    review_mode: false,
                     task_events: None,
                 })
             })(),
@@ -306,13 +419,12 @@ impl WorkerEngine {
                 Ok(ResponseBody::Updated {
                     snapshot,
                     message,
-                    pending_pair: None,
+                    review_mode: false,
                     task_events: None,
                 })
             })(),
             Command::UnlockEncryptedDb { path, key } => (|| -> Result<ResponseBody, String> {
                 let path_str = path.to_string_lossy().into_owned();
-                // 先在临时变量中验证解锁，失败时不关闭、不破坏当前会话，也不覆盖目标文件。
                 let db = Store::open_existing(&path_str, &key).map_err(|e| e.to_string())?;
                 let ver = db.cipher_version().map_err(|e| e.to_string())?;
                 self.staged = None;
@@ -345,24 +457,26 @@ impl WorkerEngine {
                     "已解锁加密工作库（SQLCipher {ver}）。\n\
                      路径：{}\n\
                      库 ID：{}  |  修订号：{}\n\
-                     已有批次：{} 批  |  已保存任务：{task_list}\n\n{body}",
+                     已有批次：{} 批  |  隔离待核：{} 行  |  待核候选：{} 组  |  已保存任务：{task_list}\n\n{body}",
                     path.display(),
                     snapshot.db_id,
                     snapshot.revision,
                     snapshot.batches.len(),
+                    snapshot.quarantined.len(),
+                    snapshot.candidates.len(),
                 );
                 Ok(ResponseBody::Updated {
                     snapshot,
                     message,
-                    pending_pair: None,
+                    review_mode: false,
                     task_events: None,
                 })
             })(),
             Command::PreviewImport { path } => (|| -> Result<ResponseBody, String> {
                 self.check_context(exp_db, expected_revision)?;
                 self.staged = None;
-                match read(&path, false) {
-                    Ok(batch) => {
+                match inspect(&path, false) {
+                    ImportOutcome::Ready(batch) => {
                         let dup = self
                             .store
                             .as_ref()
@@ -370,7 +484,7 @@ impl WorkerEngine {
                             .has_batch(&batch.hash)
                             .map_err(|e| e.to_string())?;
                         let summary = batch.summary.clone();
-                        let message = summary.format_preview(dup);
+                        let message = summary.format_preview_with_issues(dup, &batch.issues);
                         self.staged = Some(StagedImport {
                             preview_seq: seq,
                             db_id: self.db_id.clone(),
@@ -385,10 +499,9 @@ impl WorkerEngine {
                             message,
                         })
                     }
-                    Err(err) => Err(format!(
-                        "【导入前预检失败（未写入任何数据）】\n文件：{}\n异常原因：{err}",
-                        path.display()
-                    )),
+                    ImportOutcome::Held { hash, issues } => {
+                        Err(ImportOutcome::format_held_report(&path, &hash, &issues))
+                    }
                 }
             })(),
             Command::CommitImport { preview_seq } => (|| -> Result<ResponseBody, String> {
@@ -406,13 +519,13 @@ impl WorkerEngine {
                     .add(&staged.batch)
                     .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
-                let pending = snapshot.events.iter().filter(|e| e.pending).count();
                 let mut message = if added {
                     format!(
-                        "已原子提交批次 {}（本方 {}，新增 {} 条观察，修订号 {}）。",
+                        "已原子提交批次 {}（本方 {}，有效已核 {} 行，隔离待核 {} 行，修订号 {}）。",
                         &staged.batch.hash[..12],
                         staged.batch.summary.owner,
                         staged.batch.rows.len(),
+                        staged.batch.quarantined.len(),
                         snapshot.revision,
                     )
                 } else {
@@ -421,15 +534,16 @@ impl WorkerEngine {
                         snapshot.revision
                     )
                 };
-                if pending > 0 {
+                if !snapshot.candidates.is_empty() {
                     message += &format!(
-                        "\n检测到 {pending} 条待核镜像行，暂未计入确定边，请点「查看候选」。"
+                        "\n检测到 {} 组待核候选（含双方镜像/同方重报），暂未计入确定边，请点「查看候选」。",
+                        snapshot.candidates.len()
                     );
                 }
                 Ok(ResponseBody::Updated {
                     snapshot,
                     message,
-                    pending_pair: None,
+                    review_mode: false,
                     task_events: None,
                 })
             })(),
@@ -440,73 +554,84 @@ impl WorkerEngine {
                 Ok(ResponseBody::Updated {
                     snapshot,
                     message: "已取消本次导入，未向工作库写入任何数据。".into(),
-                    pending_pair: None,
+                    review_mode: false,
                     task_events: None,
                 })
             })(),
-            Command::ReviewCandidate => (|| -> Result<ResponseBody, String> {
+            Command::ReviewCandidates => (|| -> Result<ResponseBody, String> {
                 self.check_context(exp_db, expected_revision)?;
                 self.staged = None;
                 let snapshot = self.snapshot()?;
-                let es = &snapshot.events;
-                let mates = |a: &Event| {
-                    es.iter()
-                        .filter(|b| b.pending && mirrors(&a.row, &b.row))
-                        .collect::<Vec<_>>()
-                };
-                let mut pending_pair = None;
-                let mut message =
-                    "没有唯一可核对的镜像对。多对多冲突需在命令行按原行 ID 核对。".to_owned();
-                for a in es.iter().filter(|e| e.pending) {
-                    let bs = mates(a);
-                    if bs.len() == 1 && mates(bs[0]).len() == 1 {
-                        let b = &bs[0].row;
-                        let a = &a.row;
-                        message = format!(
-                            "待确认  {} → {}   {} 元   请核对两行及其原始凭据，金额和日期相同只代表候选。\n{}  {}  {}\n{}  {}  {}",
-                            a.src,
-                            a.dst,
-                            yuan(a.amount.into()),
-                            a.stamp,
-                            a.evidence,
-                            a.note,
-                            b.stamp,
-                            b.evidence,
-                            b.note
-                        );
-                        pending_pair = Some((a.id.clone(), b.id.clone()));
-                        break;
-                    }
-                }
+                let message = snapshot.format_candidate_panel(0);
                 Ok(ResponseBody::Updated {
                     snapshot,
                     message,
-                    pending_pair,
+                    review_mode: true,
                     task_events: None,
                 })
             })(),
-            Command::ConfirmPair { a, b } => (|| -> Result<ResponseBody, String> {
+            Command::DecideCandidate { a, b, kind, reason } => {
+                (|| -> Result<ResponseBody, String> {
+                    self.check_context(exp_db, expected_revision)?;
+                    self.staged = None;
+                    self.store
+                        .as_mut()
+                        .ok_or("当前尚未打开任何工作库")?
+                        .decide(&a, &b, kind, &reason)
+                        .map_err(|e| e.to_string())?;
+                    let snapshot = self.snapshot()?;
+                    let verb = match kind {
+                        ReviewKind::Confirmed => "已确认为同一笔",
+                        ReviewKind::Distinct => "已标为不同笔",
+                    };
+                    let reason_text = if reason.trim().is_empty() {
+                        "（未填理由）"
+                    } else {
+                        reason.trim()
+                    };
+                    let message = format!(
+                        "{verb}（修订号 {}，理由：{reason_text}）。\n\n{}",
+                        snapshot.revision,
+                        snapshot.format_candidate_panel(0)
+                    );
+                    Ok(ResponseBody::Updated {
+                        snapshot,
+                        message,
+                        review_mode: true,
+                        task_events: None,
+                    })
+                })()
+            }
+            Command::UndoDecision { a, b } => (|| -> Result<ResponseBody, String> {
                 self.check_context(exp_db, expected_revision)?;
                 self.staged = None;
                 self.store
                     .as_mut()
                     .ok_or("当前尚未打开任何工作库")?
-                    .link(&a, &b)
+                    .undo_decision(&a, &b)
                     .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
-                let pending = snapshot.events.iter().filter(|e| e.pending).count();
-                let mut message = format!(
-                    "已确认一对镜像交易（修订号 {}）。再次点「查看候选」，或点击图上金额查原行。",
-                    snapshot.revision
+                let message = format!(
+                    "已撤销复核决定（修订号 {}），相关候选已恢复未决状态。\n\n{}",
+                    snapshot.revision,
+                    snapshot.format_candidate_panel(0)
                 );
-                if pending > 0 {
-                    message +=
-                        &format!("\n仍有 {pending} 条待核行未计入确定边，请继续点击「查看候选」。");
-                }
                 Ok(ResponseBody::Updated {
                     snapshot,
                     message,
-                    pending_pair: None,
+                    review_mode: true,
+                    task_events: None,
+                })
+            })(),
+            Command::ShowQuarantine => (|| -> Result<ResponseBody, String> {
+                self.check_context(exp_db, expected_revision)?;
+                self.staged = None;
+                let snapshot = self.snapshot()?;
+                let message = snapshot.format_quarantine_panel();
+                Ok(ResponseBody::Updated {
+                    snapshot,
+                    message,
+                    review_mode: false,
                     task_events: None,
                 })
             })(),
@@ -527,7 +652,7 @@ impl WorkerEngine {
                 Ok(ResponseBody::Updated {
                     snapshot,
                     message: format!("已保存命名任务「{name}」：锚点 {anchor}，最大跳数 {hops}。"),
-                    pending_pair: None,
+                    review_mode: false,
                     task_events: None,
                 })
             })(),
@@ -545,7 +670,7 @@ impl WorkerEngine {
                 Ok(ResponseBody::Updated {
                     snapshot,
                     message,
-                    pending_pair: None,
+                    review_mode: false,
                     task_events: Some(task_events),
                 })
             })(),
@@ -564,10 +689,10 @@ impl WorkerEngine {
                 Ok(ResponseBody::Updated {
                     snapshot,
                     message: format!(
-                        "已删除批次 {} 及相关配对与运行摘要（修订号 {rev}）。\n\n{body}",
+                        "已删除批次 {} 及相关配对、隔离行与运行摘要（修订号 {rev}）。\n\n{body}",
                         &hash[..hash.len().min(12)],
                     ),
-                    pending_pair: None,
+                    review_mode: false,
                     task_events: None,
                 })
             })(),
@@ -583,7 +708,7 @@ impl WorkerEngine {
                 Ok(ResponseBody::Updated {
                     snapshot,
                     message,
-                    pending_pair: None,
+                    review_mode: false,
                     task_events: None,
                 })
             })(),
@@ -723,7 +848,6 @@ mod tests {
             }),
         };
         assert!(guard.accept(&r2));
-        // 旧序号到达必须被拒收
         let stale_seq = Response {
             seq: s1,
             db_id: "db-new".into(),
@@ -734,7 +858,6 @@ mod tests {
             }),
         };
         assert!(!guard.accept(&stale_seq));
-        // 新序号但属于已切换前的旧库也必须被拒收
         let s3 = guard.next_request_seq();
         let stale_db = Response {
             seq: s3,
@@ -755,7 +878,6 @@ mod tests {
         let fixture_bad = probe::resolve_fixture("bad.xlsx");
         let (mut handle, rx, mut guard) = spawn_sync();
 
-        // 1. 新建加密库：禁止自动灌入 A
         let resp = call(
             &handle,
             &rx,
@@ -772,7 +894,6 @@ mod tests {
         assert_eq!(snapshot.batches.len(), 0);
         assert_eq!(snapshot.revision, 0);
 
-        // 2. 预检 A 展示摘要，取消导入后零写入
         let prev = call(
             &handle,
             &rx,
@@ -802,16 +923,16 @@ mod tests {
         assert_eq!(snapshot.row_count, 0);
         assert_eq!(snapshot.revision, 0);
 
-        // 3. 预检 bad.xlsx 返回余额异常且零写入
         let bad = call(
             &handle,
             &rx,
             &mut guard,
             Command::PreviewImport { path: fixture_bad },
         );
-        assert!(bad.result.unwrap_err().contains("余额"));
+        let bad_err = bad.result.unwrap_err();
+        assert!(bad_err.contains("BALANCE_BREAK"));
+        assert!(bad_err.contains("余额断点"));
 
-        // 4. 关闭后校验：重复新建拒绝、错误口令解锁拒绝且文件字节 SHA-256 完全不变
         handle.shutdown();
         let before_hash = sha256(&db_path);
         let (mut handle2, rx2, mut guard2) = spawn_sync();
@@ -851,7 +972,6 @@ mod tests {
         let fixture_b = probe::resolve_fixture("B.xlsx");
         let key = "synthetic-demo-only";
 
-        // === 会话 1：GUI 后台写线程新建空库 -> 预检并导入 A -> 保存锚点任务 -> 运行 -> 退出 ===
         let (mut h1, rx1, mut g1) = spawn_sync();
         call(
             &h1,
@@ -911,7 +1031,6 @@ mod tests {
         };
         h1.shutdown();
 
-        // === 会话 2：重启后解锁 -> 补 B -> 重复补 B -> 两次确认本对 -> 运行任务 -> 删 B -> 运行任务 ===
         let (mut h2, rx2, mut g2) = spawn_sync();
         let unlocked = call(
             &h2,
@@ -929,7 +1048,6 @@ mod tests {
         assert_eq!(snapshot.tasks.len(), 1);
         assert_eq!(snapshot.tasks[0].name, "sample");
 
-        // 补 B
         let prev_b = call(
             &h2,
             &rx2,
@@ -957,7 +1075,6 @@ mod tests {
         .unwrap();
         let rev_after_b = g2.active_revision;
 
-        // 重复补 B：预检提示重复，提交不增加批次也不改修订号
         let prev_b_dup = call(
             &h2,
             &rx2,
@@ -987,16 +1104,25 @@ mod tests {
         .unwrap();
         assert_eq!(g2.active_revision, rev_after_b);
 
-        // 确认两对镜像
         for _ in 0..2 {
-            let rev = call(&h2, &rx2, &mut g2, Command::ReviewCandidate);
-            let ResponseBody::Updated { pending_pair, .. } = rev.result.unwrap() else {
+            let rev = call(&h2, &rx2, &mut g2, Command::ReviewCandidates);
+            let ResponseBody::Updated { snapshot, .. } = rev.result.unwrap() else {
                 panic!("expected review");
             };
-            let (a, b) = pending_pair.expect("expected mirror candidate");
-            call(&h2, &rx2, &mut g2, Command::ConfirmPair { a, b })
-                .result
-                .unwrap();
+            let cand = snapshot.candidates[0].clone();
+            call(
+                &h2,
+                &rx2,
+                &mut g2,
+                Command::DecideCandidate {
+                    a: cand.a,
+                    b: cand.b,
+                    kind: ReviewKind::Confirmed,
+                    reason: "双边凭证核对一致".into(),
+                },
+            )
+            .result
+            .unwrap();
         }
         let run2 = call(
             &h2,
@@ -1014,7 +1140,6 @@ mod tests {
             panic!("expected run2");
         };
 
-        // 删 B 再运行任务
         call(
             &h2,
             &rx2,
@@ -1042,7 +1167,6 @@ mod tests {
         };
         h2.shutdown();
 
-        // === 用 trace-store 的 ledger 二进制（或直接通过 Store）对比完全一致的输出 ===
         let ledger_bin =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/ledger");
         let run_cli = |args: &[&str]| -> String {
@@ -1093,10 +1217,9 @@ mod tests {
             assert_eq!(gui_after_b.trim(), cli_after_b.trim());
             assert_eq!(gui_after_del.trim(), cli_after_del.trim());
         } else {
-            // 即使在单独 cargo test -p trace-desktop（尚未先构建 ledger）时也通过 Store 逐字校验一致
             let mut db = Store::open(cli_db.to_str().unwrap(), key).unwrap();
-            let ba = read(&fixture_a, false).unwrap();
-            let bb = read(&fixture_b, false).unwrap();
+            let ba = trace_store::import::read(&fixture_a, false).unwrap();
+            let bb = trace_store::import::read(&fixture_b, false).unwrap();
             db.add(&ba).unwrap();
             db.task("sample", &ba.rows[0].id, 3).unwrap();
             let (r1, p1) = db.run("sample").unwrap();
@@ -1123,5 +1246,86 @@ mod tests {
 
         let _ = std::fs::remove_file(&gui_db);
         let _ = std::fs::remove_file(&cli_db);
+    }
+
+    #[test]
+    fn p2_worker_supports_picking_any_candidate_distinct_and_undo() {
+        let fixture_a = probe::resolve_fixture("A.xlsx");
+        let fixture_b = probe::resolve_fixture("B.xlsx");
+        let (mut handle, rx, mut guard) = spawn_sync();
+
+        call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::OpenMemoryDemo {
+                auto_load_a: true,
+                fixture_a,
+            },
+        )
+        .result
+        .unwrap();
+
+        let prev_b = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::PreviewImport { path: fixture_b },
+        );
+        let ResponseBody::ImportPreviewed { preview_seq, .. } = prev_b.result.unwrap() else {
+            panic!("expected preview B");
+        };
+        call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::CommitImport { preview_seq },
+        )
+        .result
+        .unwrap();
+
+        // 查看候选：2 组并列，直接选第 2 组（索引 1）标为不同笔并保存理由
+        let rev = call(&handle, &rx, &mut guard, Command::ReviewCandidates);
+        let ResponseBody::Updated { snapshot, .. } = rev.result.unwrap() else {
+            panic!("expected review");
+        };
+        assert_eq!(snapshot.candidates.len(), 2);
+        let second = snapshot.candidates[1].clone();
+
+        let decided = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::DecideCandidate {
+                a: second.a.clone(),
+                b: second.b.clone(),
+                kind: ReviewKind::Distinct,
+                reason: "人工核验属不同笔".into(),
+            },
+        );
+        let ResponseBody::Updated { snapshot, .. } = decided.result.unwrap() else {
+            panic!("expected decided");
+        };
+        assert_eq!(snapshot.candidates.len(), 1);
+        assert_eq!(snapshot.decisions.len(), 1);
+        assert_eq!(snapshot.decisions[0].reason, "人工核验属不同笔");
+
+        // 撤销后恢复为 2 组候选
+        let undone = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::UndoDecision {
+                a: second.a,
+                b: second.b,
+            },
+        );
+        let ResponseBody::Updated { snapshot, .. } = undone.result.unwrap() else {
+            panic!("expected undone");
+        };
+        assert_eq!(snapshot.candidates.len(), 2);
+        assert!(snapshot.decisions.is_empty());
+
+        handle.shutdown();
     }
 }

@@ -5,29 +5,32 @@ mod worker;
 use slint::{Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, SharedString};
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     path::{Path, PathBuf},
     rc::Rc,
 };
-use trace_core::{layout, project, total, yuan, Event};
+use trace_core::{layout, project, total, yuan, Event, ReviewKind};
 use trace_store::Res;
 use worker::{Command, Request, Response, ResponseBody, ResponseGuard, Snapshot, WorkerHandle};
 
 const CANVAS_W: i32 = 1112;
-const CANVAS_H: i32 = 316;
+const CANVAS_H: i32 = 290;
 
 slint::slint! {
 import { Button, LineEdit, TextEdit } from "std-widgets.slint";
 export struct Mark { px: int, py: int, label: string, hint: string, node: bool, caption: string }
 export component Desk inherits Window {
- title: "审钱钱 (shenqianqian) · 财政资金追踪 · 持久加密工作库";
+ title: "审钱钱 (shenqianqian) · 财政资金追踪 · 质量核验与多候选复核";
  width: 1160px; height: 780px; background:#f2f5f8;
  in property <image> links;
  in property <[Mark]> marks;
  in property <string> stats;
  in property <string> mode-label: "内存演示（关闭清空）";
- in property <string> detail-title: "证据、导入预检与任务结果 · 点击金额查看原行，支持 Ctrl+A / Ctrl+C 复制";
+ in property <string> detail-title: "证据、导入预检与多候选复核 · 点击金额查看原行，支持 Ctrl+A / Ctrl+C 复制";
+ in property <string> cand-label: "候选 0/0";
  in property <bool> preview-ready: false;
- in property <bool> pair-ready: false;
+ in property <bool> cand-ready: false;
+ in property <bool> can-undo: false;
  in property <bool> has-batch: false;
  in property <bool> delete-armed: false;
  in property <bool> busy: false;
@@ -35,19 +38,20 @@ export component Desk inherits Window {
  in-out property <string> db-path;
  in-out property <string> db-key;
  in-out property <string> source: "fixtures/A.xlsx";
+ in-out property <string> review-reason;
  in-out property <string> task-name: "sample";
  in-out property <string> anchor-id;
  callback action(string);
  callback drain-responses();
 
- Rectangle {x:0px; y:0px; width:100%; height:64px; background:#16364f;
- Text {x:24px; y:14px; color:white; text:"审钱钱"; font-size:24px; font-weight:700;}
- Text {x:116px; y:21px; color:#93d4ce; text:root.mode-label; font-size:14px;}
- Text {x:560px; y:21px; color:white; text:root.stats; font-size:15px;}
+ Rectangle {x:0px; y:0px; width:100%; height:60px; background:#16364f;
+ Text {x:24px; y:12px; color:white; text:"审钱钱"; font-size:23px; font-weight:700;}
+ Text {x:112px; y:19px; color:#93d4ce; text:root.mode-label; font-size:13px;}
+ Text {x:510px; y:19px; color:white; text:root.stats; font-size:14px;}
  }
 
  // 第 1 行：持久加密工作库（新建 / 解锁 / 切回内存演示），口令严格遮蔽
- HorizontalLayout {x:24px; y:74px; width:1112px; height:34px; spacing:8px;
+ HorizontalLayout {x:24px; y:68px; width:1112px; height:32px; spacing:8px;
  LineEdit {text <=> root.db-path; placeholder-text:"加密工作库路径（如 ~/shenqianqian-work/test.db）"; horizontal-stretch:2;}
  LineEdit {text <=> root.db-key; input-type: InputType.password; placeholder-text:"库口令（遮蔽输入，错误口令不覆盖文件）"; horizontal-stretch:1;}
  Button {text:"新建加密库"; enabled:!root.busy; clicked=>{root.action("db_create");}}
@@ -55,22 +59,33 @@ export component Desk inherits Window {
  Button {text:"内存演示"; enabled:!root.busy; clicked=>{root.action("db_demo");}}
  }
 
- // 第 2 行：标准表导入前预检 / 确认 / 取消 + 双边镜像核对
- HorizontalLayout {x:24px; y:116px; width:1112px; height:34px; spacing:8px;
+ // 第 2 行：标准表导入前预检 / 确认 / 取消 + 隔离待核查看
+ HorizontalLayout {x:24px; y:106px; width:1112px; height:32px; spacing:8px;
  LineEdit {text <=> root.source; placeholder-text:"标准 XLSX 路径（支持中文输入法与路径复制）"; horizontal-stretch:2;}
  Button {text:"预览导入"; enabled:!root.busy; clicked=>{root.action("preview");}}
  Button {text:"预检 A"; enabled:!root.busy; clicked=>{root.action("preview_a");}}
  Button {text:"预检 B"; enabled:!root.busy; clicked=>{root.action("preview_b");}}
  Button {text:"确认写入"; enabled:!root.busy && root.preview-ready; clicked=>{root.action("commit");}}
  Button {text:"取消导入"; enabled:!root.busy && root.preview-ready; clicked=>{root.action("cancel");}}
- Button {text:"查看候选"; enabled:!root.busy; clicked=>{root.action("review");}}
- Button {text:"确认本对"; enabled:!root.busy && root.pair-ready; clicked=>{root.action("confirm");}}
+ Button {text:"隔离待核"; enabled:!root.busy; clicked=>{root.action("quarantine");}}
  Button {text:"全部关系"; enabled:!root.busy; clicked=>{root.action("all");}}
  }
 
- // 第 3 行：锚点任务与批次管理 + P0 诊断
- HorizontalLayout {x:24px; y:158px; width:1112px; height:34px; spacing:8px;
- LineEdit {text <=> root.task-name; placeholder-text:"任务名"; width:110px;}
+ // 第 3 行：P2 多候选并列复核（任选候选、填复核理由、确认同一笔 / 标为不同笔 / 撤销）
+ HorizontalLayout {x:24px; y:144px; width:1112px; height:32px; spacing:8px;
+ Button {text:"查看候选"; enabled:!root.busy; clicked=>{root.action("review");}}
+ Button {text:"上一对"; enabled:!root.busy && root.cand-ready; clicked=>{root.action("cand_prev");}}
+ Button {text:"下一对"; enabled:!root.busy && root.cand-ready; clicked=>{root.action("cand_next");}}
+ Text {text:root.cand-label; vertical-alignment:center; color:#224861; font-size:13px; width:76px;}
+ LineEdit {text <=> root.review-reason; placeholder-text:"复核理由（可选，随复核决定持久保存）"; horizontal-stretch:2;}
+ Button {text:"确认同一笔"; enabled:!root.busy && root.cand-ready; clicked=>{root.action("confirm");}}
+ Button {text:"标为不同笔"; enabled:!root.busy && root.cand-ready; clicked=>{root.action("distinct");}}
+ Button {text:"撤销复核"; enabled:!root.busy && root.can-undo; clicked=>{root.action("undo_review");}}
+ }
+
+ // 第 4 行：锚点任务与批次管理 + P0 诊断
+ HorizontalLayout {x:24px; y:182px; width:1112px; height:32px; spacing:8px;
+ LineEdit {text <=> root.task-name; placeholder-text:"任务名"; width:100px;}
  LineEdit {text <=> root.anchor-id; placeholder-text:"锚点行 ID（批次摘要:物理行号）"; horizontal-stretch:2;}
  Button {text:"保存锚点"; enabled:!root.busy; clicked=>{root.action("task_save");}}
  Button {text:"运行任务"; enabled:!root.busy; clicked=>{root.action("task_run");}}
@@ -80,20 +95,20 @@ export component Desk inherits Window {
  }
 
  // 画布区
- Rectangle {x:24px; y:202px; width:1112px; height:316px; background:white; border-radius:10px; clip:true;
- Image {source:root.links; width:1112px; height:316px;}
+ Rectangle {x:24px; y:222px; width:1112px; height:290px; background:white; border-radius:10px; clip:true;
+ Image {source:root.links; width:1112px; height:290px;}
  for m in root.marks : Rectangle {
- x:m.px * 1px; y:m.py * 1px; width: m.node ? 134px : 145px; height:m.node ? 56px : 32px;
+ x:m.px * 1px; y:m.py * 1px; width: m.node ? 134px : 168px; height:m.node ? 54px : 32px;
  background:m.node ? #184c66 : touch.has-hover ? #bbe7de : #e0f2ef;
  border-radius:7px;
  Text {text:m.label; horizontal-alignment:center; vertical-alignment:center; overflow:elide;
- color:m.node ? white : #065955; font-size:m.node ? 17px : 13px; font-weight:600;}
+ color:m.node ? white : #065955; font-size:m.node ? 16px : 12px; font-weight:600;}
  touch:=TouchArea{clicked=>{root.action("clear"); root.detail=m.hint;}}
  }
  }
 
- Text {x:26px; y:526px; height:24px; text:root.detail-title; font-size:14px; color:#224861;}
- TextEdit {x:24px; y:554px; width:1112px; height:206px; text:root.detail; read-only:true;}
+ Text {x:26px; y:518px; height:24px; text:root.detail-title; font-size:14px; color:#224861;}
+ TextEdit {x:24px; y:544px; width:1112px; height:220px; text:root.detail; read-only:true;}
 }
 }
 
@@ -102,7 +117,8 @@ struct UiState {
     backend: String,
     font_info: String,
     staged_preview_seq: Option<u64>,
-    pending_pair: Option<(String, String)>,
+    last_snapshot: Option<Snapshot>,
+    selected_candidate: usize,
     last_batch_hash: Option<String>,
     last_batch_owner: String,
     delete_armed_hash: Option<String>,
@@ -115,7 +131,8 @@ impl UiState {
             backend,
             font_info,
             staged_preview_seq: None,
-            pending_pair: None,
+            last_snapshot: None,
+            selected_candidate: 0,
             last_batch_hash: None,
             last_batch_owner: String::new(),
             delete_armed_hash: None,
@@ -146,6 +163,11 @@ fn scene(es: &[Event]) -> (SharedPixelBuffer<Rgb8Pixel>, Vec<Mark>) {
     buf.make_mut_slice().fill(Rgb8Pixel::new(255, 255, 255));
     let mut marks = vec![];
     let g = project(es);
+    let pending_edges: BTreeSet<(String, String)> = es
+        .iter()
+        .filter(|e| e.pending)
+        .map(|e| (e.row.src.clone(), e.row.dst.clone()))
+        .collect();
     let root = es
         .iter()
         .find(|e| !e.pending)
@@ -172,7 +194,7 @@ fn scene(es: &[Event]) -> (SharedPixelBuffer<Rgb8Pixel>, Vec<Mark>) {
             line(&mut buf, (xx, y), (xx, v));
             for d in [-6, 6] {
                 let dir = (v - y).signum();
-                line(&mut buf, (u + d, v - dir * 40), (u, v - dir * 29));
+                line(&mut buf, (u + d, v - dir * 38), (u, v - dir * 28));
             }
             (xx, (y + v) / 2)
         } else {
@@ -189,11 +211,20 @@ fn scene(es: &[Event]) -> (SharedPixelBuffer<Rgb8Pixel>, Vec<Mark>) {
             }
             ((x + u) / 2, (y + v) / 2)
         };
+        let suffix = if pending_edges.contains(&(s.clone(), t.clone())) {
+            " (+待核)"
+        } else {
+            ""
+        };
+        let mut hint = trace_store::report(ev);
+        if !suffix.is_empty() {
+            hint.push_str("\n提示：该方向另有待核镜像/重报候选未计入边总额，请点「查看候选」。");
+        }
         marks.push(Mark {
-            px: lx - 72,
+            px: lx - 84,
             py: ly - 16,
-            label: format!("{} · {}笔", yuan(total(ev)), ev.len()).into(),
-            hint: trace_store::report(ev).into(),
+            label: format!("{} · {}笔{suffix}", yuan(total(ev)), ev.len()).into(),
+            hint: hint.into(),
             ..Default::default()
         });
     }
@@ -207,7 +238,7 @@ fn scene(es: &[Event]) -> (SharedPixelBuffer<Rgb8Pixel>, Vec<Mark>) {
         };
         marks.push(Mark {
             px: x - 67,
-            py: y - 28,
+            py: y - 27,
             label: account.into(),
             node: true,
             hint: format!("{account} · {desc}").into(),
@@ -217,19 +248,37 @@ fn scene(es: &[Event]) -> (SharedPixelBuffer<Rgb8Pixel>, Vec<Mark>) {
     (buf, marks)
 }
 
+fn sync_candidate_controls(w: &Desk, ui: &mut UiState) {
+    let (cand_count, dec_count) = ui
+        .last_snapshot
+        .as_ref()
+        .map(|s| (s.candidates.len(), s.decisions.len()))
+        .unwrap_or((0, 0));
+    if cand_count == 0 {
+        ui.selected_candidate = 0;
+        w.set_cand_ready(false);
+        w.set_cand_label("候选 0/0".into());
+    } else {
+        ui.selected_candidate = ui.selected_candidate.min(cand_count - 1);
+        w.set_cand_ready(true);
+        w.set_cand_label(format!("候选 {}/{cand_count}", ui.selected_candidate + 1).into());
+    }
+    w.set_can_undo(dec_count > 0);
+}
+
 fn render_snapshot(w: &Desk, ui: &mut UiState, snap: &Snapshot, display_events: &[Event]) {
     let g = project(display_events);
-    let pending = display_events.iter().filter(|e| e.pending).count();
     let (img, marks) = scene(display_events);
     w.set_mode_label(format!("{} · 修订 {}", snap.mode.label(), snap.revision).into());
     w.set_stats(
         format!(
-            "批次 {}   观察 {}   已上图 {}   关系 {}   待核 {}",
+            "批次 {}  观察 {}  隔离 {}  已上图 {}  关系 {}  候选 {}",
             snap.batches.len(),
             snap.row_count,
+            snap.quarantined.len(),
             g.values().map(Vec::len).sum::<usize>(),
             g.len(),
-            pending
+            snap.candidates.len(),
         )
         .into(),
     );
@@ -256,6 +305,8 @@ fn render_snapshot(w: &Desk, ui: &mut UiState, snap: &Snapshot, display_events: 
             w.set_anchor_id(anchor.as_str().into());
         }
     }
+    ui.last_snapshot = Some(snap.clone());
+    sync_candidate_controls(w, ui);
 }
 
 fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
@@ -270,17 +321,16 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
         Ok(ResponseBody::Updated {
             snapshot,
             mut message,
-            pending_pair,
+            review_mode,
             task_events,
         }) => {
             ui.staged_preview_seq = None;
-            ui.pending_pair = pending_pair;
             w.set_preview_ready(false);
-            w.set_pair_ready(ui.pending_pair.is_some());
             let shown = task_events.as_deref().unwrap_or(&snapshot.events);
             if resp.is_db_switch {
                 w.set_anchor_id("".into());
                 w.set_db_key("".into());
+                ui.selected_candidate = 0;
             }
             render_snapshot(w, ui, &snapshot, shown);
             let g = project(shown);
@@ -289,6 +339,8 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
             }
             let title = if task_events.is_some() {
                 "任务重算结果（与 ledger run 一致）· 支持 Ctrl+A / Ctrl+C 复制"
+            } else if review_mode {
+                "多候选并列复核 · 选任意候选填理由后点「确认同一笔」「标为不同笔」或「撤销复核」"
             } else {
                 "证据与操作回执 · 点击金额查看原行，支持 Ctrl+A / Ctrl+C 复制"
             };
@@ -303,9 +355,7 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
             message,
         }) => {
             ui.staged_preview_seq = Some(preview_seq);
-            ui.pending_pair = None;
             w.set_preview_ready(true);
-            w.set_pair_ready(false);
             render_snapshot(w, ui, &snapshot, &snapshot.events);
             let dup_tag = if duplicate_in_db {
                 "重复批次（确认无新增）"
@@ -314,8 +364,8 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
             };
             w.set_detail_title(
                 format!(
-                    "导入前预检（本方 {} · {} 行 · {dup_tag}）· 请点「确认写入」或「取消导入」",
-                    summary.owner, summary.row_count
+                    "导入前预检（本方 {} · 有效 {} / 隔离 {} · {dup_tag}）· 请点「确认写入」或「取消导入」",
+                    summary.owner, summary.row_count, summary.quarantined_count
                 )
                 .into(),
             );
@@ -323,16 +373,14 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
         }
         Ok(ResponseBody::DiagnosticText { message }) => {
             ui.staged_preview_seq = None;
-            ui.pending_pair = None;
             w.set_preview_ready(false);
-            w.set_pair_ready(false);
             w.set_detail_title("P0 / P1 加密库自检报告 · 支持 Ctrl+A / Ctrl+C 复制".into());
             w.set_detail(message.into());
         }
         Err(err) => {
             ui.staged_preview_seq = None;
             w.set_preview_ready(false);
-            w.set_detail_title("操作拦截或异常（未发生非法写入）".into());
+            w.set_detail_title("操作拦截或全批暂缓（未发生非法写入）".into());
             w.set_detail(err.into());
         }
     }
@@ -340,21 +388,36 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
 
 fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &str) {
     if action == "clear" {
-        ui.pending_pair = None;
         ui.delete_armed_hash = None;
-        w.set_pair_ready(false);
         w.set_delete_armed(false);
         w.set_detail_title("画布节点/边证据下钻 · 金额为交易发生额（元）".into());
         return;
     }
     if action == "probe" {
-        ui.pending_pair = None;
         ui.delete_armed_hash = None;
-        w.set_pair_ready(false);
         w.set_delete_armed(false);
         let scale = w.window().scale_factor();
         w.set_detail_title("P0 环境诊断报告 · 支持 Ctrl+A / Ctrl+C 复制".into());
         w.set_detail(probe::environment_report(&ui.backend, &ui.font_info, Some(scale)).into());
+        return;
+    }
+    if action == "cand_prev" || action == "cand_next" {
+        if let Some(snap) = ui.last_snapshot.clone() {
+            if !snap.candidates.is_empty() {
+                let n = snap.candidates.len();
+                ui.selected_candidate = if action == "cand_prev" {
+                    (ui.selected_candidate + n - 1) % n
+                } else {
+                    (ui.selected_candidate + 1) % n
+                };
+                sync_candidate_controls(w, ui);
+                w.set_detail_title(
+                    "多候选并列复核 · 选任意候选填理由后点「确认同一笔」「标为不同笔」或「撤销复核」"
+                        .into(),
+                );
+                w.set_detail(snap.format_candidate_panel(ui.selected_candidate).into());
+            }
+        }
         return;
     }
     if action == "delete_last" {
@@ -369,7 +432,7 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
             w.set_detail(
                 format!(
                     "即将删除本机最新批次：\n  本方：{}\n  批次摘要：{hash}\n\
-                     将连带删除该批次观察、相关配对与运行摘要。\n\
+                     将连带删除该批次观察、隔离待核行、相关复核决定与运行摘要。\n\
                      若确认删除，请再次点击「确认删末批」；点击其他任意按钮可取消。",
                     ui.last_batch_owner
                 )
@@ -447,15 +510,61 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
         "cancel" => {
             send_cmd(w, ui, worker, Command::CancelImport, true);
         }
-        "review" => {
-            send_cmd(w, ui, worker, Command::ReviewCandidate, true);
+        "quarantine" => {
+            send_cmd(w, ui, worker, Command::ShowQuarantine, true);
         }
-        "confirm" => {
-            let Some((a, b)) = ui.pending_pair.clone() else {
-                w.set_detail("请先点击「查看候选」，核实双方原行后再确认。".into());
+        "review" => {
+            send_cmd(w, ui, worker, Command::ReviewCandidates, true);
+        }
+        "confirm" | "distinct" => {
+            let Some(cand) = ui
+                .last_snapshot
+                .as_ref()
+                .and_then(|s| s.candidates.get(ui.selected_candidate))
+                .cloned()
+            else {
+                w.set_detail("当前没有可复核的候选对，请先点击「查看候选」。".into());
                 return;
             };
-            send_cmd(w, ui, worker, Command::ConfirmPair { a, b }, true);
+            let kind = if action == "confirm" {
+                ReviewKind::Confirmed
+            } else {
+                ReviewKind::Distinct
+            };
+            let reason = w.get_review_reason().to_string();
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::DecideCandidate {
+                    a: cand.a,
+                    b: cand.b,
+                    kind,
+                    reason,
+                },
+                true,
+            );
+        }
+        "undo_review" => {
+            let Some(last_dec) = ui
+                .last_snapshot
+                .as_ref()
+                .and_then(|s| s.decisions.last())
+                .cloned()
+            else {
+                w.set_detail("当前没有可撤销的复核决定。".into());
+                return;
+            };
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::UndoDecision {
+                    a: last_dec.a,
+                    b: last_dec.b,
+                },
+                true,
+            );
         }
         "task_save" => {
             let name = w.get_task_name().to_string();
@@ -624,7 +733,6 @@ fn main() -> Res<()> {
         });
     })));
 
-    // 默认启动进入内存演示并加载 A 样例（保留演示入口；新建加密库绝不自动灌入 A）
     dispatch_action(&w, &mut ui.borrow_mut(), &worker.borrow(), "db_demo");
 
     let weak_act = w.as_weak();
@@ -687,13 +795,36 @@ fn desk_flow() {
     assert!(!w.get_preview_ready());
     assert!(w.get_stats().contains("观察 4"));
 
-    // 3. 预检 B -> 确认写入 -> 两次查看并确认镜像 -> 全部关系
+    // 3. 预检 B -> 确认写入 -> 浏览多候选 -> 切换选中第 2 组 -> 填理由确认 -> 撤销 -> 确认全部两对
     step(&w, &mut ui, &worker, "preview_b");
     step(&w, &mut ui, &worker, "commit");
     assert!(w.get_stats().contains("观察 7"));
+    assert!(w.get_stats().contains("候选 2"));
+
+    step(&w, &mut ui, &worker, "review");
+    assert!(w.get_cand_ready());
+    assert_eq!(w.get_cand_label().as_str(), "候选 1/2");
+    dispatch_action(&w, &mut ui, &worker, "cand_next");
+    assert_eq!(w.get_cand_label().as_str(), "候选 2/2");
+
+    w.set_review_reason("核对回单一致".into());
+    step(&w, &mut ui, &worker, "confirm");
+    assert!(w.get_can_undo());
+    // 确认 1 对后，另一对仍在待核区，画布边上应带 (+待核) 提示
+    let marks = w.get_marks();
+    let has_pending_badge = (0..marks.row_count()).any(|i| {
+        marks
+            .row_data(i)
+            .is_some_and(|m| m.label.contains("(+待核)"))
+    });
+    assert!(has_pending_badge);
+
+    // 撤销刚才的确认，恢复 2 组候选
+    step(&w, &mut ui, &worker, "undo_review");
+    assert!(w.get_stats().contains("候选 2"));
+
+    // 正式确认两对并查看全部关系
     for _ in 0..2 {
-        step(&w, &mut ui, &worker, "review");
-        assert!(w.get_pair_ready());
         step(&w, &mut ui, &worker, "confirm");
     }
     step(&w, &mut ui, &worker, "all");

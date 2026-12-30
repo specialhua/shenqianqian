@@ -1,8 +1,12 @@
 pub mod import;
-use import::Batch;
+use import::{Batch, QuarantinedRow};
 use rusqlite::{params, Connection, OpenFlags};
+use std::collections::BTreeSet;
 use std::path::Path;
-use trace_core::{events, forward, mirrors, project, total, yuan, Event, Row};
+use trace_core::{
+    classify_pair, find_candidates, forward, pair_key, project, resolve_events, total, yuan,
+    Candidate, Decision, Event, MatchConfig, ReviewKind, Row,
+};
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,7 +43,9 @@ impl Store {
  CREATE INDEX IF NOT EXISTS ledger ON obs(owner,stamp);
  CREATE TABLE IF NOT EXISTS pairs(a TEXT PRIMARY KEY REFERENCES obs ON DELETE CASCADE,b TEXT UNIQUE REFERENCES obs ON DELETE CASCADE);
  CREATE TABLE IF NOT EXISTS tasks(name TEXT PRIMARY KEY,anchor TEXT REFERENCES obs ON DELETE SET NULL,hops INT);
- CREATE TABLE IF NOT EXISTS runs(name TEXT,revision INT,n INT,PRIMARY KEY(name,revision));")?;
+ CREATE TABLE IF NOT EXISTS runs(name TEXT,revision INT,n INT,PRIMARY KEY(name,revision));
+ CREATE TABLE IF NOT EXISTS quarantine(id TEXT PRIMARY KEY,batch TEXT REFERENCES batch ON DELETE CASCADE,sheet TEXT,line INT,col TEXT,code TEXT,raw_value TEXT,detail TEXT,owner TEXT,stamp TEXT,amount INT,raw_line TEXT);
+ CREATE TABLE IF NOT EXISTS review_decisions(a TEXT NOT NULL REFERENCES obs ON DELETE CASCADE,b TEXT NOT NULL REFERENCES obs ON DELETE CASCADE,kind TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(a,b));")?;
         Ok(Self(db))
     }
     pub fn open(path: &str, key: &str) -> Res<Self> {
@@ -112,7 +118,9 @@ impl Store {
             return Err("该加密库缺少审钱钱基础表结构（原文件未被修改）".into());
         }
         db.execute_batch(
-            "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;",
+            "PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;
+ CREATE TABLE IF NOT EXISTS quarantine(id TEXT PRIMARY KEY,batch TEXT REFERENCES batch ON DELETE CASCADE,sheet TEXT,line INT,col TEXT,code TEXT,raw_value TEXT,detail TEXT,owner TEXT,stamp TEXT,amount INT,raw_line TEXT);
+ CREATE TABLE IF NOT EXISTS review_decisions(a TEXT NOT NULL REFERENCES obs ON DELETE CASCADE,b TEXT NOT NULL REFERENCES obs ON DELETE CASCADE,kind TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(a,b));",
         )?;
         Ok(Self(db))
     }
@@ -216,6 +224,25 @@ impl Store {
                 ],
             )?;
         }
+        for q in &b.quarantined {
+            t.execute(
+                "INSERT INTO quarantine VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                params![
+                    q.id,
+                    b.hash,
+                    q.sheet,
+                    q.line as i64,
+                    q.col,
+                    q.code,
+                    q.raw_value,
+                    q.detail,
+                    q.owner,
+                    q.stamp,
+                    q.amount,
+                    q.raw_line
+                ],
+            )?;
+        }
         t.execute("UPDATE info SET revision=revision+1", [])?;
         t.commit()?;
         Ok(true)
@@ -239,6 +266,7 @@ impl Store {
                 owner: r.get(1)?,
                 src: r.get(2)?,
                 dst: r.get(3)?,
+                currency: "CNY".into(),
                 stamp: r.get(4)?,
                 amount: r.get(5)?,
                 after: r.get(6)?,
@@ -248,29 +276,145 @@ impl Store {
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
-    pub fn view(&self) -> Res<Vec<Event>> {
-        let mut q = self.0.prepare("SELECT a,b FROM pairs")?;
-        let pairs = q
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(events(&self.rows()?, &pairs))
+    pub fn quarantined(&self) -> Res<Vec<QuarantinedRow>> {
+        let mut q = self.0.prepare(
+            "SELECT id,sheet,line,col,code,raw_value,detail,owner,stamp,amount,raw_line
+             FROM quarantine ORDER BY batch,line,id",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok(QuarantinedRow {
+                id: r.get(0)?,
+                sheet: r.get(1)?,
+                line: r.get::<_, i64>(2)? as usize,
+                col: r.get(3)?,
+                code: r.get(4)?,
+                raw_value: r.get(5)?,
+                detail: r.get(6)?,
+                owner: r.get(7)?,
+                stamp: r.get(8)?,
+                amount: r.get(9)?,
+                raw_line: r.get(10)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
-    pub fn link(&mut self, a: &str, b: &str) -> Res<()> {
+    pub fn decisions(&self) -> Res<Vec<Decision>> {
+        let mut out = Vec::new();
+        let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut q = self
+            .0
+            .prepare("SELECT a,b,kind,reason FROM review_decisions ORDER BY rowid ASC")?;
+        for item in q.query_map([], |r| {
+            let a: String = r.get(0)?;
+            let b: String = r.get(1)?;
+            let kind_s: String = r.get(2)?;
+            let reason: String = r.get(3)?;
+            Ok((a, b, kind_s, reason))
+        })? {
+            let (a, b, kind_s, reason) = item?;
+            if let Some(kind) = ReviewKind::parse(&kind_s) {
+                let (k1, k2) = pair_key(&a, &b);
+                seen.insert((k1.to_owned(), k2.to_owned()));
+                out.push(Decision { a, b, kind, reason });
+            }
+        }
+        // 兼容直接由早期 ledger pair 写入的 pairs 表
+        let mut qp = self.0.prepare("SELECT a,b FROM pairs ORDER BY rowid ASC")?;
+        for item in qp.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (a, b) = item?;
+            let (k1, k2) = pair_key(&a, &b);
+            if seen.insert((k1.to_owned(), k2.to_owned())) {
+                out.push(Decision {
+                    a,
+                    b,
+                    kind: ReviewKind::Confirmed,
+                    reason: String::new(),
+                });
+            }
+        }
+        Ok(out)
+    }
+    pub fn candidates(&self) -> Res<Vec<Candidate>> {
+        Ok(find_candidates(
+            &self.rows()?,
+            &self.decisions()?,
+            MatchConfig::default(),
+        ))
+    }
+    pub fn view(&self) -> Res<Vec<Event>> {
+        Ok(resolve_events(
+            &self.rows()?,
+            &self.decisions()?,
+            MatchConfig::default(),
+        ))
+    }
+    pub fn decide(&mut self, a: &str, b: &str, kind: ReviewKind, reason: &str) -> Res<()> {
         let rows = self.rows()?;
         let find = |s: &str| rows.iter().find(|r| r.id == s).ok_or("观察不存在");
-        if !mirrors(find(a)?, find(b)?) {
-            return Err("不符合镜像候选条件".into());
+        let (ra, rb) = (find(a)?, find(b)?);
+        let cfg = MatchConfig::default();
+        let Some((cand_kind, _)) = classify_pair(ra, rb, cfg) else {
+            return Err("不符合镜像或同方重报候选条件".into());
+        };
+        let (ka, kb) = pair_key(a, b);
+        let reason = reason.trim();
+        let existing = self.decisions()?;
+        if kind == ReviewKind::Confirmed {
+            let occupied = existing.iter().any(|d| {
+                d.kind == ReviewKind::Confirmed
+                    && (d.a == ka || d.b == ka || d.a == kb || d.b == kb)
+            });
+            if occupied {
+                return Err("候选已被其他确认配对占用".into());
+            }
         }
         let t = self.0.transaction()?;
-        if t.execute("INSERT INTO pairs SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM pairs WHERE a IN (?1,?2) OR b IN (?1,?2))",[a,b])?!=1{return Err("候选已被占用".into())}
+        t.execute(
+            "INSERT OR REPLACE INTO review_decisions(a,b,kind,reason) VALUES(?1,?2,?3,?4)",
+            params![ka, kb, kind.as_str(), reason],
+        )?;
+        if kind == ReviewKind::Confirmed && cand_kind == trace_core::CandidateKind::TwoSidedMirror {
+            t.execute(
+                "INSERT OR IGNORE INTO pairs(a,b) VALUES(?1,?2)",
+                params![ka, kb],
+            )?;
+        } else {
+            t.execute(
+                "DELETE FROM pairs WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1)",
+                params![ka, kb],
+            )?;
+        }
         t.execute("UPDATE info SET revision=revision+1", [])?;
         t.commit()?;
         Ok(())
     }
+    pub fn undo_decision(&mut self, a: &str, b: &str) -> Res<()> {
+        let (ka, kb) = pair_key(a, b);
+        let t = self.0.transaction()?;
+        let n1 = t.execute(
+            "DELETE FROM review_decisions WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1)",
+            params![ka, kb],
+        )?;
+        let n2 = t.execute(
+            "DELETE FROM pairs WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1)",
+            params![ka, kb],
+        )?;
+        if n1 == 0 && n2 == 0 {
+            return Err("没有这条复核决定".into());
+        }
+        t.execute("UPDATE info SET revision=revision+1", [])?;
+        t.commit()?;
+        Ok(())
+    }
+    pub fn link(&mut self, a: &str, b: &str) -> Res<()> {
+        self.decide(a, b, ReviewKind::Confirmed, "")
+    }
     pub fn unlink(&mut self, a: &str) -> Res<()> {
         let t = self.0.transaction()?;
-        if t.execute("DELETE FROM pairs WHERE a=?1 OR b=?1", [a])? != 1 {
-            return Err("没有这条配对".into());
+        let n1 = t.execute("DELETE FROM pairs WHERE a=?1 OR b=?1", [a])?;
+        let n2 = t.execute("DELETE FROM review_decisions WHERE a=?1 OR b=?1", [a])?;
+        if n1 == 0 && n2 == 0 {
+            return Err("没有这条配对或复核决定".into());
         }
         t.execute("UPDATE info SET revision=revision+1", [])?;
         t.commit()?;

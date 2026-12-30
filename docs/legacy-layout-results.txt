@@ -1,0 +1,22 @@
+'A' A>B/2/70000000,A>C/1/30000000,F>A/1/100000000
+'A','B' A>B/2/70000000,A>C/1/30000000,B>C/1/65000000,F>A/1/100000000
+'A','B' A>B/2/70000000,A>C/1/30000000,B>C/1/65000000,F>A/1/100000000
+'A' A>B/2/70000000,A>C/1/30000000,F>A/1/100000000
+'A','B' A>B/2/70000000,A>C/1/30000000,B>C/1/65000000,F>A/1/100000000
+PASS ledger | observations=7 events=5 pairs=4
+split default nodes=5 parts=1 center_rect_overlaps=0
+split up nodes=5 parts=1 center_rect_overlaps=0
+return default nodes=4 parts=1 center_rect_overlaps=0
+return up nodes=4 parts=1 center_rect_overlaps=0
+separate default nodes=5 parts=3 center_rect_overlaps=0
+separate up nodes=5 parts=3 center_rect_overlaps=0
+wide default nodes=3 parts=1 center_rect_overlaps=0
+[([(NodeIndex(2), (0.0, 11.5)), (NodeIndex(1), (37.5, 11.5)), (NodeIndex(0), (22.75, 0.0))], 2.0, 2.0)]
+wide up nodes=3 parts=1 center_rect_overlaps=0
+[([(NodeIndex(1), (37.5, 11.5)), (NodeIndex(0), (22.75, 0.0)), (NodeIndex(2), (0.0, 11.5))], 2.0, 2.0)]
+100 default nodes=100 parts=1 center_rect_overlaps=0
+100 up nodes=100 parts=1 center_rect_overlaps=0
+300 default nodes=300 parts=1 center_rect_overlaps=0
+300 up nodes=300 parts=1 center_rect_overlaps=0
+cycle5 default TIMEOUT 3s TIMEOUT 3s TIMEOUT 3s
+cycle5 up nodes=5 parts=1 center_rect_overlaps=0 nodes=5 parts=1 center_rect_overlaps=0 nodes=5 parts=1 center_rect_overlaps=0

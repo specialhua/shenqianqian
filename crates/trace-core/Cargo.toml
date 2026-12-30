@@ -1,0 +1,7 @@
+[package]
+name="trace-core"
+version.workspace=true
+edition.workspace=true
+rust-version.workspace=true
+[dependencies]
+petgraph="0.8"

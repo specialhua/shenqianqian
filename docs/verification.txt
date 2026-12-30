@@ -1,0 +1,82 @@
+   Compiling trace-store v1.2.0 (./crates/trace-store)
+   Compiling trace-desktop v1.2.0 (./crates/trace-desktop)
+    Finished `test` profile [unoptimized] target(s) in 20.94s
+     Running unittests src/lib.rs (target/debug/deps/trace_core-a197d78424d6bdb4)
+
+running 2 tests
+test tests::exact ... ok
+test tests::exhaustive ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running unittests src/main.rs (target/debug/deps/trace_desktop-d825520bf56b90fe)
+
+running 1 test
+test desk_flow ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.64s
+
+     Running unittests src/lib.rs (target/debug/deps/trace_store-e1a43b5b33d442cf)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/bin/ledger.rs (target/debug/deps/ledger-d5d12f7a9fe743cd)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/flow.rs (target/debug/deps/flow-05086c9d375aa8e7)
+
+running 4 tests
+test bad_balance ... ok
+test double_payment ... ok
+test end_to_end ... ok
+2026-12-30 16:08:24.052: ERROR CORE sqlcipher_page_cipher: hmac check failed for pgno=1
+2026-12-30 16:08:24.055: ERROR CORE sqlite3Codec: error decrypting page 1 data: 1
+2026-12-30 16:08:24.055: ERROR CORE sqlcipher_codec_ctx_set_error 1
+test reopen ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.90s
+
+   Doc-tests trace_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests trace_store
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling trace-desktop v1.2.0 (./crates/trace-desktop)
+    Finished `dev` profile [unoptimized] target(s) in 25.14s
+导入成功 286414d0a42ffb8ff2a7d67f5403d5bb80124beddd0615a1fe968e67b57dd336
+前次修订 None · 时序候选
+A → B  700000.00 元  2 笔
+  2025-06-02 10:00:00  A 流水!3 · SYN 原表 第3行  合成样例  虚构 
+  2025-06-04 10:00:00  A 流水!5 · SYN 原表 第5行  合成样例  虚构 
+A → C  300000.00 元  1 笔
+  2025-06-03 10:00:00  A 流水!4 · SYN 原表 第4行  合成样例  虚构 
+F → A  1000000.00 元  1 笔
+  2025-06-01 10:00:00  A 流水!2 · SYN 原表 第2行  合成样例  虚构 
+
+导入成功 448b6c1c9f68e9c1c1ae0e8492a672d8c590bf7053ed906141e4b9d6ac343d16
+前次修订 Some(1) · 时序候选
+A → B  700000.00 元  2 笔
+  2025-06-02 10:00:00  A 流水!3 · SYN 原表 第3行  合成样例  虚构 
+  2025-06-02 10:00:00  B 流水!2 · SYN 原表 第2行  合成样例  虚构 
+  2025-06-04 10:00:00  A 流水!5 · SYN 原表 第5行  合成样例  虚构 
+  2025-06-04 10:00:00  B 流水!3 · SYN 原表 第3行  合成样例  虚构 
+A → C  300000.00 元  1 笔
+  2025-06-03 10:00:00  A 流水!4 · SYN 原表 第4行  合成样例  虚构 
+B → C  650000.00 元  1 笔
+  2025-06-05 10:00:00  B 流水!4 · SYN 原表 第4行  合成样例  虚构 
+F → A  1000000.00 元  1 笔
+  2025-06-01 10:00:00  A 流水!2 · SYN 原表 第2行  合成样例  虚构 
+
+PASS: A -> A+B -> A

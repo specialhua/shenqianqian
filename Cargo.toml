@@ -7,3 +7,6 @@ edition="2021"
 rust-version="1.88"
 [profile.dev]
 debug=0
+[profile.release]
+lto="thin"
+strip=true

@@ -23,6 +23,39 @@ impl Store {
  CREATE TABLE IF NOT EXISTS runs(name TEXT,revision INT,n INT,PRIMARY KEY(name,revision));")?;
         Ok(Self(db))
     }
+    pub fn cipher_version(&self) -> Res<String> {
+        let ver: String = self
+            .0
+            .query_row("PRAGMA cipher_version", [], |r| r.get(0))?;
+        if ver.trim().is_empty() {
+            return Err("未启用 SQLCipher 加密，拒绝继续".into());
+        }
+        Ok(ver)
+    }
+    pub fn verify_integrity(&self) -> Res<String> {
+        let ver = self.cipher_version()?;
+        let integrity: String = self
+            .0
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+        if integrity != "ok" {
+            return Err(format!("integrity_check 失败：{integrity}").into());
+        }
+        let mut fk = self.0.prepare("PRAGMA foreign_key_check")?;
+        if fk.query_map([], |_| Ok(()))?.next().is_some() {
+            return Err("foreign_key_check 存在外键异常".into());
+        }
+        let mut ci = self.0.prepare("PRAGMA cipher_integrity_check")?;
+        let mut cipher_issues = Vec::new();
+        for row in ci.query_map([], |r| r.get::<_, String>(0))? {
+            cipher_issues.push(row?);
+        }
+        if !cipher_issues.is_empty() {
+            return Err(
+                format!("cipher_integrity_check 异常：{}", cipher_issues.join("; ")).into(),
+            );
+        }
+        Ok(ver)
+    }
     pub fn add(&mut self, b: &Batch) -> Res<bool> {
         let t = self.0.transaction()?;
         if t.execute(

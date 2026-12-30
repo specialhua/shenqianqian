@@ -3,10 +3,16 @@ name="trace-store"
 version.workspace=true
 edition.workspace=true
 rust-version.workspace=true
+
+[features]
+vendored-openssl=["rusqlite/bundled-sqlcipher-vendored-openssl"]
+
 [dependencies]
 trace-core={path="../trace-core"}
 rusqlite={version="=0.37.0",features=["bundled-sqlcipher"]}
 calamine="=0.31.0"
 sha2="0.10"
 chrono={version="0.4",default-features=false,features=["std"]}
+
+[dev-dependencies]
 rust_xlsxwriter="0.90"

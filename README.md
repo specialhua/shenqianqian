@@ -1,10 +1,10 @@
-# 财政资金追踪｜v1.2 研发验证包
+# 审钱钱（shenqianqian）｜财政资金追踪 v1.2 研发验证包
 
-**只使用虚构数据。** 本包可编译，未通过实际审计业务、UOS 或安全验收。先读 ARCHITECTURE-v1.2.md 的实现矩阵，再参照 AGENTS.md 按阶段开发。docs/preview.png 是 Slint 软件渲染结果。
+**只使用虚构数据。** 本包可编译，未通过实际审计业务、UOS 实机或安全验收。先读 ARCHITECTURE-v1.2.md 的实现矩阵，再参照 AGENTS.md 按阶段开发。docs/preview.png 是 Slint 软件渲染结果。
 
 ## 在 Mac 或 Linux 上打开
 
-进入解压后的工程根目录，使用 Rust 1.88.0、系统 C 编译器、pkg-config 和 OpenSSL 开发库。Mac 可使用 Xcode 命令行工具与 Homebrew 的 pkg-config、openssl@3。若自动发现失败，设置 OPENSSL_DIR 为 brew --prefix openssl@3 的输出。Linux 构建机需正常字体和窗口后端。不是免安装二进制包。
+进入工程根目录，使用 Rust 1.88+、系统 C 编译器、pkg-config 和 OpenSSL 开发库。Mac 可使用 Xcode 命令行工具与 Homebrew 的 OpenSSL（如 `OPENSSL_DIR=$(brew --prefix openssl)`，或启用 `--features trace-store/vendored-openssl` 静态内嵌 OpenSSL）。Linux 构建机需正常字体和窗口后端。
 
 ```sh
 cargo fetch --locked
@@ -12,7 +12,26 @@ cargo build --locked --offline --workspace
 cargo run --locked --offline -p trace-desktop
 ```
 
-首次 fetch 需要联网或提前准备缓存。本包没有 vendor 目录。用户机与构建机分开，不能在 Mac 上直接生成未经验证的 UOS 发行包。若系统后端未选中软件渲染，可在启动前执行 export SLINT_BACKEND=winit-software。若系统默认 sans-serif 只有 WOFF2，先检查 fontconfig 的默认 TTF，可参考 docs/fontconfig-linux.example。
+## UOS ARM64 离线兼容包（P0 / M0）
+
+参考 `pdf-ofd-pages` 实测方案，在 macOS/Linux 上可通过 `cargo-zigbuild`、`zig`、`dpkg-deb` 与 `aarch64-unknown-linux-gnu` target 本地交叉构建面向统信 UOS V20（glibc 2.28、纯软件渲染、静态内嵌 OpenSSL/SQLCipher）的离线 `.deb`：
+
+```sh
+COMPAT_ARCH=arm64 bash packaging/build_deb.sh
+# 产物：dist/shenqianqian_<版本>_uos20_arm64.deb
+```
+
+拷至离线 UOS 目标机后的安装与 P0 验证命令（仅使用合成样例）：
+
+```sh
+sudo dpkg -i shenqianqian_*_uos20_arm64.deb
+sh /usr/share/shenqianqian/uos-p0-check.sh      # 采集环境、SQLCipher 自检与 CLI 回归，生成 ~/shenqianqian-p0-test/
+shenqianqian                                    # 启动桌面界面测试中文字形、输入法、点击金额与环境诊断
+# 将 ~/shenqianqian-p0-test/synthetic-probe.db 拷至第二台获准 UOS 设备后执行：
+shenqianqian --verify-copy /路径/synthetic-probe.db
+```
+
+默认在统信 UOS 同时存在 `DISPLAY` 与 `WAYLAND_DISPLAY` 时优先走 `X11 / XWayland`（失败自动回退 Wayland），也可用 `SHENQIANQIAN_WINDOW_BACKEND=wayland|x11` 手动对比。若系统后端未选中软件渲染，可在启动前执行 `export SLINT_BACKEND=winit-software`。若系统默认 sans-serif 只有 WOFF2，可参考 `docs/fontconfig-linux.example`。
 
 ## 90 秒演示
 

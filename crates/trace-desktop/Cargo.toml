@@ -3,7 +3,16 @@ name="trace-desktop"
 version.workspace=true
 edition.workspace=true
 rust-version.workspace=true
+
+[[bin]]
+name="shenqianqian"
+path="src/main.rs"
+
+[features]
+vendored-openssl=["trace-store/vendored-openssl"]
+
 [dependencies]
 trace-core={path="../trace-core"}
 trace-store={path="../trace-store"}
-slint={version="=1.12.1",default-features=false,features=["std","backend-winit","renderer-software","compat-1-2"]}
+sha2="0.10"
+slint={version="=1.12.1",default-features=false,features=["std","backend-winit","renderer-software","compat-1-2","unstable-winit-030"]}

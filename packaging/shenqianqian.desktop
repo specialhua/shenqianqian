@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=审钱钱
+GenericName=财政资金追踪（UOS 基线验证）
+Comment=离线单机财政资金追踪工具（仅合成样例验证）
+Exec=/usr/bin/shenqianqian
+Terminal=false
+Categories=Office;Utility;

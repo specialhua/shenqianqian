@@ -264,6 +264,59 @@ fn blank_card_interest_rows_and_red_ink_reversals_pass_balance_proof() {
 }
 
 #[test]
+fn same_day_interest_interleaving_reconciles_by_balance_chain_and_catches_real_breaks() {
+    // 复现真实银行同日乱序：日终结息（时间 00:00:00 或空、空卡号）插在现金支取与 ATM 取款之间：
+    //   原第3行：卡号1234 现金支取 借 2000.00 -> 余额 53112.03
+    //   原第4行：(空卡号) 结息    贷   27.43 -> 余额 48139.46  (实际发生在 ATM 取款之后！)
+    //   原第5行：卡号1234 ATM取款 借 5000.00 -> 余额 48112.03
+    // 真实余额链：53112.03 - 5000.00 = 48112.03 -> + 27.43 = 48139.46
+    let csv = "\
+本方账号,110000000000001234,本方户名,合成户主丙\n\
+交易日期,交易时间,交易卡号,借贷方向,交易金额,账户余额,摘要\n\
+2025-06-21,09:30:00,6228000000000001234,借,2000.00,53112.03,现金支取\n\
+2025-06-21,00:00:00,,贷,27.43,48139.46,结息\n\
+2025-06-21,14:20:00,6228000000000001234,借,5000.00,48112.03,ATM取款\n\
+2025-06-22,10:00:00,6228000000000001234,借,139.46,48000.00,次日消费\n";
+    let p = tmp_path("same-day-interest-interleave.csv");
+    std::fs::write(&p, csv).unwrap();
+
+    let analysis = analyze_file(&p, None).unwrap();
+    let std_wb = materialize(&analysis, &analysis.default_plan()).unwrap();
+    let ImportOutcome::Ready(batch) = inspect_standard_workbook(&std_wb) else {
+        panic!("expected same-day balance chain reconciliation to succeed");
+    };
+    assert_eq!(batch.rows.len(), 4);
+    assert_eq!(batch.summary.reconciled_days.len(), 1);
+    assert!(batch.summary.reconciled_days[0].contains("2025-06-21"));
+    assert!(batch.summary.reconciled_days[0].contains("第3行 → 第5行 → 第4行"));
+    // 闭环重排后的行序：现金支取(53112.03) -> ATM取款(48112.03) -> 结息(48139.46) -> 次日消费(48000.00)
+    assert_eq!(batch.rows[0].after, Some(5_311_203));
+    assert_eq!(batch.rows[1].after, Some(4_811_203));
+    assert_eq!(batch.rows[2].after, Some(4_813_946));
+    assert!(batch.rows[2].note.contains("卡号=(无卡/主账户)"));
+    assert_eq!(batch.rows[3].after, Some(4_800_000));
+    // 保留各自原始物理行号
+    assert!(batch.rows[1].evidence.contains("CSV!5"));
+    assert!(batch.rows[2].evidence.contains("CSV!4"));
+
+    // 反例：若同日内余额确实差 1 分钱（48112.02），绝不能闭环放行，必须全批暂缓
+    let csv_broken = csv.replace("48112.03", "48112.02");
+    let p_bad = tmp_path("same-day-interest-broken.csv");
+    std::fs::write(&p_bad, csv_broken).unwrap();
+    let a_bad = analyze_file(&p_bad, None).unwrap();
+    let sw_bad = materialize(&a_bad, &a_bad.default_plan()).unwrap();
+    match inspect_standard_workbook(&sw_bad) {
+        ImportOutcome::Held { issues, .. } => {
+            assert!(issues.iter().any(|i| i.code == "BALANCE_BREAK"));
+        }
+        ImportOutcome::Ready(_) => panic!("expected BALANCE_BREAK on 1-cent discrepancy"),
+    }
+
+    let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(&p_bad);
+}
+
+#[test]
 fn raw_csv_with_balance_break_or_formula_triggers_batch_hold() {
     // 1. 余额断点必须触发全批暂缓
     let csv_bad_bal = "\

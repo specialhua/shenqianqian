@@ -106,6 +106,7 @@ pub struct BatchSummary {
     pub row_count: usize,
     pub quarantined_count: usize,
     pub balance_chain_unverified: bool,
+    pub reconciled_days: Vec<String>,
     pub inflow_count: usize,
     pub inflow_total: i128,
     pub outflow_count: usize,
@@ -182,6 +183,17 @@ impl BatchSummary {
             yuan(self.outflow_total),
             self.hash,
         );
+        if !self.reconciled_days.is_empty() {
+            out.push_str(&format!(
+                "同日余额链闭环核验提示（共 {} 日，原表物理行号均已原样保留）：\n",
+                self.reconciled_days.len()
+            ));
+            for note in &self.reconciled_days {
+                out.push_str("  * ");
+                out.push_str(note);
+                out.push('\n');
+            }
+        }
         if !issues.is_empty() {
             out.push_str("隔离待核明细（保留原行定位，不计入确定边）：\n");
             for issue in issues {
@@ -1168,6 +1180,7 @@ pub fn inspect(path: &Path, legacy: bool) -> ImportOutcome {
         row_count: rows.len(),
         quarantined_count: quarantined.len(),
         balance_chain_unverified,
+        reconciled_days: Vec::new(),
         inflow_count,
         inflow_total,
         outflow_count,
@@ -1196,8 +1209,229 @@ pub fn read(path: &Path, legacy: bool) -> Res<Batch> {
     }
 }
 
+struct PendingLedgerRow {
+    date: NaiveDate,
+    sheet: String,
+    line: usize,
+    delta: i64,
+    after: Option<i64>,
+    row: Row,
+    /// 该行之前是否隔着被隔离待核的行（若隔着则不能与前面的余额连链）
+    broken_before: bool,
+}
+
+fn sequential_balance_ok(prev_bal: Option<i64>, items: &[PendingLedgerRow]) -> bool {
+    let mut cur = prev_bal;
+    for item in items {
+        if let (Some(p), Some(a)) = (cur, item.after) {
+            if p.checked_add(item.delta) != Some(a) {
+                return false;
+            }
+        }
+        cur = item.after;
+    }
+    true
+}
+
+/// 在同一天内按「前值 + Δ = 交易后余额」寻找严格首尾相接的余额链排列（O(N log N) 索引 + 有界 DFS）。
+/// 解决银行日终结息（时间记 00:00:00 或空）被银行导出插到白天交易前面造成的假余额断点；
+/// 若账面存在真实缺行或金额差错，必返回 None 并照常触发 BALANCE_BREAK 全批暂缓。
+fn find_same_day_balance_chain(
+    prev_bal: Option<i64>,
+    items: &[PendingLedgerRow],
+) -> Option<Vec<usize>> {
+    let n = items.len();
+    if n < 2 {
+        return None;
+    }
+    let mut by_req_prev: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    let mut req_counts: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut after_counts: BTreeMap<i64, usize> = BTreeMap::new();
+
+    for (i, item) in items.iter().enumerate() {
+        let a = item.after?;
+        let rp = a.checked_sub(item.delta)?;
+        by_req_prev.entry(rp).or_default().push(i);
+        *req_counts.entry(rp).or_insert(0) += 1;
+        *after_counts.entry(a).or_insert(0) += 1;
+    }
+
+    let starts: Vec<usize> = if let Some(b0) = prev_bal {
+        by_req_prev.get(&b0).cloned().unwrap_or_default()
+    } else {
+        // 无期初余额（如首日）：按欧拉通路入度/出度定位唯一链头余额
+        let mut unbalanced_starts = Vec::new();
+        for (&bal, &rc) in &req_counts {
+            let ac = after_counts.get(&bal).copied().unwrap_or(0);
+            if rc > ac {
+                if rc - ac > 1 {
+                    return None;
+                }
+                unbalanced_starts.push(bal);
+            }
+        }
+        if unbalanced_starts.len() > 1 {
+            return None;
+        }
+        if let Some(&start_bal) = unbalanced_starts.first() {
+            by_req_prev.get(&start_bal).cloned().unwrap_or_default()
+        } else {
+            (0..n).collect()
+        }
+    };
+
+    if starts.is_empty() {
+        return None;
+    }
+
+    fn dfs(
+        items: &[PendingLedgerRow],
+        by_req_prev: &BTreeMap<i64, Vec<usize>>,
+        used: &mut [bool],
+        path: &mut Vec<usize>,
+        budget: &mut usize,
+    ) -> bool {
+        if path.len() == items.len() {
+            return true;
+        }
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let cur_bal = items[*path.last().unwrap()].after.unwrap();
+        let Some(cands) = by_req_prev.get(&cur_bal) else {
+            return false;
+        };
+        let mut tried_pairs: Vec<(i64, i64)> = Vec::new();
+        for &idx in cands {
+            if used[idx] {
+                continue;
+            }
+            let sig = (items[idx].delta, items[idx].after.unwrap());
+            if tried_pairs.contains(&sig) {
+                continue;
+            }
+            tried_pairs.push(sig);
+            used[idx] = true;
+            path.push(idx);
+            if dfs(items, by_req_prev, used, path, budget) {
+                return true;
+            }
+            path.pop();
+            used[idx] = false;
+        }
+        false
+    }
+
+    let mut used = vec![false; n];
+    let mut path = Vec::with_capacity(n);
+    let mut budget = 10_000usize;
+    let mut tried_start_sigs: Vec<(i64, i64)> = Vec::new();
+    for s_idx in starts {
+        let sig = (items[s_idx].delta, items[s_idx].after.unwrap());
+        if tried_start_sigs.contains(&sig) {
+            continue;
+        }
+        tried_start_sigs.push(sig);
+        used[s_idx] = true;
+        path.push(s_idx);
+        if dfs(items, &by_req_prev, &mut used, &mut path, &mut budget) {
+            return Some(path);
+        }
+        path.pop();
+        used[s_idx] = false;
+    }
+    None
+}
+
+fn verify_and_reconcile_rows(
+    initial_balance: Option<i64>,
+    pending: Vec<PendingLedgerRow>,
+    holds: &mut Vec<RowIssue>,
+) -> (Vec<Row>, Vec<String>) {
+    let mut out_rows = Vec::with_capacity(pending.len());
+    let mut reconciled_days = Vec::new();
+    let mut balance = initial_balance;
+
+    // 按「同日期且中间无隔离断口」分段核验
+    let mut idx = 0usize;
+    while idx < pending.len() {
+        if pending[idx].broken_before {
+            balance = None;
+        }
+        let day_date = pending[idx].date;
+        let mut end = idx + 1;
+        while end < pending.len() && pending[end].date == day_date && !pending[end].broken_before {
+            end += 1;
+        }
+        let slice = &pending[idx..end];
+        if sequential_balance_ok(balance, slice) {
+            for item in slice {
+                balance = item.after;
+                out_rows.push(item.row.clone());
+            }
+        } else if let Some(perm) = find_same_day_balance_chain(balance, slice) {
+            let line_order: Vec<String> = perm
+                .iter()
+                .map(|&i| format!("第{}行", slice[i].line))
+                .collect();
+            let last_after = slice[*perm.last().unwrap()].after;
+            let first_after = slice[perm[0]].after;
+            let bal_span = match (first_after, last_after) {
+                (Some(a), Some(b)) => format!("{} → {} 元", yuan(a.into()), yuan(b.into())),
+                _ => "已闭环".into(),
+            };
+            reconciled_days.push(format!(
+                "{day_date}：同日 {} 笔导出序与账面入账序不一致，已按余额链闭环核验（入账序：{}，余额 {bal_span}）",
+                slice.len(),
+                line_order.join(" → ")
+            ));
+            for &i in &perm {
+                balance = slice[i].after;
+                out_rows.push(slice[i].row.clone());
+            }
+        } else {
+            for item in slice {
+                if let (Some(prev_bal), Some(actual_bal)) = (balance, item.after) {
+                    let expected = prev_bal.checked_add(item.delta);
+                    if expected != Some(actual_bal) {
+                        let exp_str = expected
+                            .map(|e| yuan(e.into()))
+                            .unwrap_or_else(|| "溢出".into());
+                        let diff_str = expected
+                            .map(|e| yuan(i128::from(actual_bal) - i128::from(e)))
+                            .unwrap_or_else(|| "溢出".into());
+                        holds.push(RowIssue {
+                            sheet: item.sheet.clone(),
+                            row: item.line,
+                            col: "交易后余额".into(),
+                            code: "BALANCE_BREAK".into(),
+                            raw_value: yuan(actual_bal.into()),
+                            detail: format!(
+                                "余额断点：前值={} 元，本笔变化={} 元，预期={} 元，实值={} 元，差额={} 元",
+                                yuan(prev_bal.into()),
+                                yuan(item.delta.into()),
+                                exp_str,
+                                yuan(actual_bal.into()),
+                                diff_str
+                            ),
+                            severity: IssueSeverity::BatchHold,
+                        });
+                    }
+                }
+                balance = item.after;
+                out_rows.push(item.row.clone());
+            }
+        }
+        idx = end;
+    }
+
+    (out_rows, reconciled_days)
+}
+
 /// 将 `trace-importer` 经人工确认后物化的标准合同工作簿（StandardWorkbook）送入与 P2 完全一致的质量核验引擎：
 /// - 原始文件公式单元格 / 余额断点 -> 全批暂缓（BatchHold）
+/// - 同一天内因银行日终结息（00:00:00 或空时间）插队导致的顺序错位，按「前值 + Δ = 余额」做同日余额链闭环核验并明示提示
 /// - 归一化阶段或行级校验异常（科学计数法、数值长卡号、方向无法识别等）-> 逐行隔离待核（RowQuarantine）
 /// - 批次摘要（SHA-256）严格沿用原始输入文件字节摘要，确保重复导入同一原始银行表自动去重。
 pub fn inspect_standard_workbook(sw: &trace_importer::StandardWorkbook) -> ImportOutcome {
@@ -1265,7 +1499,7 @@ pub fn inspect_standard_workbook(sw: &trace_importer::StandardWorkbook) -> Impor
         });
     }
 
-    let mut balance = if sw.meta["期初余额"].is_empty() {
+    let initial_balance = if sw.meta["期初余额"].is_empty() {
         None
     } else {
         match amount_text(&sw.meta["期初余额"]) {
@@ -1292,17 +1526,17 @@ pub fn inspect_standard_workbook(sw: &trace_importer::StandardWorkbook) -> Impor
         };
     }
 
-    let mut rows: Vec<Row> = Vec::new();
+    let mut pending_rows: Vec<PendingLedgerRow> = Vec::new();
     let mut quarantined: Vec<QuarantinedRow> = Vec::new();
     let mut row_issues: Vec<RowIssue> = Vec::new();
     let mut balance_chain_unverified = false;
+    let mut broken_before_next = false;
     let mut prev_date: Option<NaiveDate> = None;
-    let mut prev_time: Option<NaiveTime> = None;
 
     for item in &sw.rows {
         match item {
             trace_importer::MaterializedRow::Quarantine { issue, .. } => {
-                balance = None;
+                broken_before_next = true;
                 balance_chain_unverified = true;
                 row_issues.push(RowIssue {
                     sheet: issue.sheet.clone(),
@@ -1348,7 +1582,7 @@ pub fn inspect_standard_workbook(sw: &trace_importer::StandardWorkbook) -> Impor
                 );
 
                 let mut push_q = |col_name: &str, code: &str, raw_val: String, detail: String| {
-                    balance = None;
+                    broken_before_next = true;
                     balance_chain_unverified = true;
                     row_issues.push(RowIssue {
                         sheet: sr.orig_sheet.clone(),
@@ -1374,7 +1608,7 @@ pub fn inspect_standard_workbook(sw: &trace_importer::StandardWorkbook) -> Impor
                     });
                 };
 
-                let parsed = (|| -> Result<(NaiveDate, Option<NaiveTime>, String, i64, Option<i64>), (&str, &'static str, String, String)> {
+                let parsed = (|| -> Result<(NaiveDate, String, i64, Option<i64>), (&str, &'static str, String, String)> {
                     let m = amount_text(&sr.amount)
                         .map_err(|(c, d)| ("金额", c, sr.amount.clone(), d))?;
                     if m <= 0 {
@@ -1401,13 +1635,13 @@ pub fn inspect_standard_workbook(sw: &trace_importer::StandardWorkbook) -> Impor
                             }
                         }
                     }
-                    let (parsed_time, stamp) = if sr.trade_time.is_empty() {
-                        (None, sr.trade_date.clone())
+                    let stamp = if sr.trade_time.is_empty() {
+                        sr.trade_date.clone()
                     } else {
-                        let nt = NaiveTime::parse_from_str(&sr.trade_time, "%H:%M:%S").map_err(|_| {
+                        NaiveTime::parse_from_str(&sr.trade_time, "%H:%M:%S").map_err(|_| {
                             ("交易时间", "INVALID_TIME", sr.trade_time.clone(), "时间格式须为 HH:MM:SS".into())
                         })?;
-                        (Some(nt), format!("{} {}", sr.trade_date, sr.trade_time))
+                        format!("{} {}", sr.trade_date, sr.trade_time)
                     };
                     let after = if sr.balance.is_empty() {
                         None
@@ -1417,10 +1651,10 @@ pub fn inspect_standard_workbook(sw: &trace_importer::StandardWorkbook) -> Impor
                                 .map_err(|(c, d)| ("交易后余额", c, sr.balance.clone(), d))?,
                         )
                     };
-                    Ok((date, parsed_time, stamp, x, after))
+                    Ok((date, stamp, x, after))
                 })();
 
-                let (date, parsed_time, stamp, x, after) = match parsed {
+                let (date, stamp, x, after) = match parsed {
                     Ok(v) => v,
                     Err((c, code, rv, det)) => {
                         push_q(c, code, rv, det);
@@ -1428,6 +1662,8 @@ pub fn inspect_standard_workbook(sw: &trace_importer::StandardWorkbook) -> Impor
                     }
                 };
 
+                // 跨日期倒序仍严格隔离；同日内的时间/行序错位（如银行日终结息记 00:00:00 插在白天交易前）
+                // 统一交由同日余额链闭环核验，凭账面余额证明真实入账序。
                 if let Some(pd) = prev_date {
                     if date < pd {
                         push_q(
@@ -1438,51 +1674,8 @@ pub fn inspect_standard_workbook(sw: &trace_importer::StandardWorkbook) -> Impor
                         );
                         continue;
                     }
-                    if date == pd {
-                        if let (Some(pt), Some(ct)) = (prev_time, parsed_time) {
-                            if ct < pt {
-                                push_q(
-                                    "交易时间",
-                                    "ORDER_ANOMALY",
-                                    stamp.clone(),
-                                    format!("同日精确时间早于上一有效行（{pt}）"),
-                                );
-                                continue;
-                            }
-                        }
-                    }
                 }
                 prev_date = Some(date);
-                prev_time = parsed_time;
-
-                if let (Some(prev_bal), Some(actual_bal)) = (balance, after) {
-                    let expected = prev_bal.checked_add(x);
-                    if expected != Some(actual_bal) {
-                        let exp_str = expected
-                            .map(|e| yuan(e.into()))
-                            .unwrap_or_else(|| "溢出".into());
-                        let diff_str = expected
-                            .map(|e| yuan(i128::from(actual_bal) - i128::from(e)))
-                            .unwrap_or_else(|| "溢出".into());
-                        holds.push(RowIssue {
-                            sheet: sr.orig_sheet.clone(),
-                            row: line,
-                            col: "交易后余额".into(),
-                            code: "BALANCE_BREAK".into(),
-                            raw_value: yuan(actual_bal.into()),
-                            detail: format!(
-                                "余额断点：前值={} 元，本笔变化={} 元，预期={} 元，实值={} 元，差额={} 元",
-                                yuan(prev_bal.into()),
-                                yuan(x.into()),
-                                exp_str,
-                                yuan(actual_bal.into()),
-                                diff_str
-                            ),
-                            severity: IssueSeverity::BatchHold,
-                        });
-                    }
-                }
-                balance = after;
 
                 let (src, dst) = if x > 0 {
                     (sr.counter_account.clone(), own.clone())
@@ -1498,21 +1691,33 @@ pub fn inspect_standard_workbook(sw: &trace_importer::StandardWorkbook) -> Impor
                     note.push_str(" | 线索: ");
                     note.push_str(&sr.extra_clues);
                 }
-                rows.push(Row {
-                    id: format!("{hash}:{line}"),
-                    owner: own.clone(),
-                    src,
-                    dst,
-                    currency: sw.meta["币种"].clone(),
-                    stamp,
-                    amount: x.abs(),
+                pending_rows.push(PendingLedgerRow {
+                    date,
+                    sheet: sr.orig_sheet.clone(),
+                    line,
+                    delta: x,
                     after,
-                    evidence: format!("{own} {}!{line} · {source}", sr.orig_sheet),
-                    note,
+                    broken_before: broken_before_next,
+                    row: Row {
+                        id: format!("{hash}:{line}"),
+                        owner: own.clone(),
+                        src,
+                        dst,
+                        currency: sw.meta["币种"].clone(),
+                        stamp,
+                        amount: x.abs(),
+                        after,
+                        evidence: format!("{own} {}!{line} · {source}", sr.orig_sheet),
+                        note,
+                    },
                 });
+                broken_before_next = false;
             }
         }
     }
+
+    let (rows, reconciled_days) =
+        verify_and_reconcile_rows(initial_balance, pending_rows, &mut holds);
 
     if !holds.is_empty() {
         return ImportOutcome::Held {
@@ -1576,6 +1781,7 @@ pub fn inspect_standard_workbook(sw: &trace_importer::StandardWorkbook) -> Impor
         row_count: rows.len(),
         quarantined_count: quarantined.len(),
         balance_chain_unverified,
+        reconciled_days,
         inflow_count,
         inflow_total,
         outflow_count,

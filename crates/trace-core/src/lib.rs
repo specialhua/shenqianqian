@@ -8,6 +8,12 @@
 //! - `forward` 按 `src` 建立日期有序索引并用二分定位，消除 O(E^2) 全表扫描；
 //! - `Row` 明确区分原序 (`orig_seq`)、时间 (`stamp`)、账面序 (`ledger_seq`) 与结构化来源/卡号/参考号/扩展字段 (`meta`)。
 
+pub mod graph;
+pub use graph::{
+    compute_set_stats, format_edge_detail, format_node_detail, format_node_detail_with_rendered,
+    parse_valid_iso_date, project_three_tier, DirectedEdge, GraphFilter, GraphProjection, SetStats,
+};
+
 use petgraph::graphmap::DiGraphMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -371,6 +377,20 @@ pub struct Event {
     pub row: Row,
     pub refs: Vec<Row>,
     pub pending: bool,
+}
+
+impl Event {
+    /// 稳定事件标识：按事件包含的全部观察 ID 升序拼接，供三层投影按事件 ID 去重计一次。
+    pub fn event_id(&self) -> String {
+        let mut ids: Vec<&str> = self.refs.iter().map(|r| r.id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            self.row.id.clone()
+        } else {
+            ids.join("|")
+        }
+    }
 }
 
 fn canonical_candidate_order<'a>(

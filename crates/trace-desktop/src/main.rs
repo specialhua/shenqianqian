@@ -12,14 +12,18 @@ use std::{
     rc::Rc,
 };
 use trace_core::{
-    cents, project_three_tier, yuan, Event, GraphFilter, GraphProjection, ReviewKind,
+    cents, project_three_tier_with_identity, yuan, CardFilter, Event, GraphFilter, GraphProjection,
+    ReviewKind,
 };
-use trace_store::Res;
-use worker::{Command, Request, Response, ResponseBody, ResponseGuard, Snapshot, WorkerHandle};
+use trace_store::{Res, TaskCanvasState, DEFAULT_PROJECT_ID};
+use worker::{
+    Command, ImportIdentityDecision, Request, Response, ResponseBody, ResponseGuard, Snapshot,
+    WorkerHandle,
+};
 
 const CANVAS_W: i32 = 1112;
 const CANVAS_H: i32 = 256;
-const CANVAS_H_MAX: i32 = 640;
+const CANVAS_H_MAX: i32 = 680;
 
 slint::slint! {
 import { Button, LineEdit, TextEdit } from "std-widgets.slint";
@@ -36,25 +40,33 @@ export struct Mark {
     pending-badge: bool,
 }
 export component Desk inherits Window {
- title: "审钱钱 (shenqianqian) · 财政资金追踪 · 关系图与查证";
- width: 1160px; height: 780px; background:#f2f5f8;
+ title: "审钱钱 (shenqianqian) · 财政资金追踪 · 跨年项目、人员库与关系图查证";
+ width: 1160px; height: 836px; background:#f2f5f8;
  in property <image> links;
  in property <[Mark]> marks;
  in property <string> stats;
  in property <string> tier-stats: "全项目：0笔 0.00元  |  筛选：0笔 0.00元  |  画布已绘制：0笔 0.00元（0点/0边）";
  in property <string> mode-label: "内存演示（关闭清空）";
- in property <string> detail-title: "证据、导入预检与多候选复核 · 点击节点/金额查看原行，拖动节点固定坐标，支持 Ctrl+A / Ctrl+C 复制";
+ in property <string> detail-title: "证据、导入预检、人员库与任务差异 · 点击节点/金额查看原行，拖动节点固定坐标";
  in property <string> cand-label: "候选 0/0";
  in property <string> sheet-label: "表 0/0";
  in property <string> zoom-label: "100%";
  in property <string> hidden-label: "显全部";
  in property <bool> preview-ready: false;
+ in property <bool> import-merge-ready: false;
+ in property <bool> ref-preview-ready: false;
  in property <bool> mapping-ready: false;
  in property <bool> mapping-reverse: false;
  in property <bool> cand-ready: false;
  in property <bool> can-undo: false;
  in property <bool> has-batch: false;
  in property <bool> delete-armed: false;
+ in property <bool> unlink-armed: false;
+ in property <bool> pending-merge-ready: false;
+ in property <bool> prin-is-org: false;
+ in property <bool> blank-card-only: false;
+ in property <bool> fold-by-principal: false;
+ in property <bool> task-needs-refresh: false;
  in property <bool> can-hide-node: false;
  in property <bool> can-unpin-node: false;
  in property <bool> has-hidden-nodes: false;
@@ -65,6 +77,11 @@ export component Desk inherits Window {
  in-out property <string> detail;
  in-out property <string> db-path;
  in-out property <string> db-key;
+ in-out property <string> project-id: "default";
+ in-out property <string> ref-purpose;
+ in-out property <string> prin-name;
+ in-out property <string> prin-id-num;
+ in-out property <string> prin-extra;
  in-out property <string> source: "fixtures/A.xlsx";
  in-out property <string> map-owner;
  in-out property <string> map-owner-name;
@@ -83,14 +100,14 @@ export component Desk inherits Window {
  callback canvas-scroll(float, float, float);
  callback drain-responses();
 
- Rectangle {x:0px; y:0px; width:100%; height:46px; background:#16364f;
- Text {x:24px; y:7px; color:white; text:"审钱钱"; font-size:22px; font-weight:700;}
- Text {x:108px; y:13px; color:#93d4ce; text:root.mode-label; font-size:13px;}
- Text {x:470px; y:13px; color:white; text:root.stats; font-size:13px;}
+ Rectangle {x:0px; y:0px; width:100%; height:44px; background:#16364f;
+ Text {x:24px; y:7px; color:white; text:"审钱钱"; font-size:21px; font-weight:700;}
+ Text {x:102px; y:13px; color:#93d4ce; text:root.mode-label; font-size:12px;}
+ Text {x:520px; y:13px; color:white; text:root.stats; font-size:12px;}
  }
 
  // 第 1 行：持久加密工作库（新建 / 解锁 / 切回内存演示），口令严格遮蔽
- HorizontalLayout {x:24px; y:50px; width:1112px; height:26px; spacing:6px; visible:!root.canvas-maximized;
+ HorizontalLayout {x:24px; y:48px; width:1112px; height:24px; spacing:5px; visible:!root.canvas-maximized;
  LineEdit {text <=> root.db-path; placeholder-text:"加密工作库路径（如 ~/shenqianqian-work/test.db）"; horizontal-stretch:2;}
  LineEdit {text <=> root.db-key; input-type: InputType.password; placeholder-text:"库口令（遮蔽输入，错误口令不覆盖文件）"; horizontal-stretch:1;}
  Button {text:"新建加密库"; enabled:!root.busy; clicked=>{root.action("db_create");}}
@@ -98,22 +115,49 @@ export component Desk inherits Window {
  Button {text:"内存演示"; enabled:!root.busy; clicked=>{root.action("db_demo");}}
  }
 
- // 第 2 行：标准表 / 银行原始表（XLSX / XLS / CSV）导入前预检 / 确认 / 取消
- HorizontalLayout {x:24px; y:80px; width:1112px; height:26px; spacing:6px; visible:!root.canvas-maximized;
+ // 第 2 行：P4 跨年项目隔离、显式引用历史批次（先预检来源/期间/用途再确认）与解除引用（与物理删除严格分开）
+ HorizontalLayout {x:24px; y:76px; width:1112px; height:24px; spacing:5px; visible:!root.canvas-maximized;
+ LineEdit {text <=> root.project-id; placeholder-text:"项目ID(如 p2026)"; width:112px;}
+ Button {text:"切项目"; enabled:!root.busy; clicked=>{root.action("project_switch");}}
+ Button {text:"建项目"; enabled:!root.busy; clicked=>{root.action("project_create");}}
+ Button {text:"项目清单"; enabled:!root.busy; clicked=>{root.action("project_list");}}
+ LineEdit {text <=> root.ref-purpose; placeholder-text:"必填：唯一批次前缀|引用目的（严禁空前缀或歧义前缀）"; horizontal-stretch:2;}
+ Button {text:"预检引用"; enabled:!root.busy; clicked=>{root.action("ref_preview");}}
+ Button {text:"确认引用"; enabled:!root.busy && root.ref-preview-ready; clicked=>{root.action("ref_confirm");}}
+ Button {text: root.unlink-armed ? "确认解除引用" : "解除末批引用"; enabled:!root.busy && root.has-batch; clicked=>{root.action("unlink_last");}}
+ }
+
+ // 第 3 行：P4 四级人员库（自然人/机构、证件仅加密保存与脱敏展示、同证人工确认/拒绝归并、账号卡/人解绑撤销）
+ HorizontalLayout {x:24px; y:104px; width:1112px; height:24px; spacing:5px; visible:!root.canvas-maximized;
+ Button {text: root.prin-is-org ? "机构" : "自然人"; width:56px; enabled:!root.busy; clicked=>{root.action("toggle_prin_kind");}}
+ LineEdit {text <=> root.prin-name; placeholder-text:"姓名/机构名"; width:108px;}
+ LineEdit {text <=> root.prin-id-num; input-type: InputType.password; placeholder-text:"证件/信用码(遮蔽)"; width:136px;}
+ LineEdit {text <=> root.prin-extra; placeholder-text:"银行,账簿,主号 / 补主号:账ID=主号 / 确认卡:卡ID / 撤销卡:卡ID / 解绑人:账ID"; horizontal-stretch:2;}
+ Button {text:"登记"; enabled:!root.busy; clicked=>{root.action("prin_register");}}
+ Button {text:"确认归并"; enabled:!root.busy && root.pending-merge-ready; clicked=>{root.action("prin_confirm_merge");}}
+ Button {text:"拒归并"; enabled:!root.busy && root.pending-merge-ready; clicked=>{root.action("prin_reject_merge");}}
+ Button {text:"人账卡"; enabled:!root.busy; clicked=>{root.action("acct_card_op");}}
+ Button {text:"人员库"; enabled:!root.busy; clicked=>{root.action("prin_show");}}
+ }
+
+ // 第 4 行：标准表 / 银行原始表（XLSX / XLS / CSV）导入前预检 / 确认（含开户页同证件归并/拒绝确认） / 取消
+ HorizontalLayout {x:24px; y:132px; width:1112px; height:24px; spacing:5px; visible:!root.canvas-maximized;
  LineEdit {text <=> root.source; placeholder-text:"标准 XLSX 或银行原始 XLSX / XLS / CSV 路径"; horizontal-stretch:2;}
  Button {text:"预览导入"; enabled:!root.busy; clicked=>{root.action("preview");}}
  Button {text:"预检 A"; enabled:!root.busy; clicked=>{root.action("preview_a");}}
  Button {text:"预检 B"; enabled:!root.busy; clicked=>{root.action("preview_b");}}
- Button {text:"确认写入"; enabled:!root.busy && root.preview-ready; clicked=>{root.action("commit");}}
+ Button {text:"确认写入"; enabled:!root.busy && root.preview-ready && !root.import-merge-ready; clicked=>{root.action("commit");}}
+ Button {text:"写入并归并"; enabled:!root.busy && root.preview-ready && root.import-merge-ready; clicked=>{root.action("commit_merge");}}
+ Button {text:"写入(拒归并)"; enabled:!root.busy && root.preview-ready && root.import-merge-ready; clicked=>{root.action("commit_reject_merge");}}
  Button {text:"取消导入"; enabled:!root.busy && (root.preview-ready || root.mapping-ready); clicked=>{root.action("cancel");}}
  Button {text:"隔离待核"; enabled:!root.busy; clicked=>{root.action("quarantine");}}
  Button {text:"全部关系"; enabled:!root.busy; clicked=>{root.action("all");}}
  }
 
- // 第 3 行：P2.5 银行原始电子表格引导映射与主体身份核对（主账号/户名/关联卡号/列微调，严禁静默落库）
- HorizontalLayout {x:24px; y:110px; width:1112px; height:26px; spacing:5px; visible:!root.canvas-maximized;
+ // 第 5 行：P2.5 银行原始电子表格引导映射与主体身份核对
+ HorizontalLayout {x:24px; y:160px; width:1112px; height:24px; spacing:5px; visible:!root.canvas-maximized;
  Button {text:"切表"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_next_sheet");}}
- Text {text:root.sheet-label; vertical-alignment:center; color:#224861; font-size:12px; width:48px;}
+ Text {text:root.sheet-label; vertical-alignment:center; color:#224861; font-size:12px; width:46px;}
  LineEdit {text <=> root.map-owner; enabled:root.mapping-ready; placeholder-text:"主账号/卡号"; horizontal-stretch:2;}
  LineEdit {text <=> root.map-owner-name; enabled:root.mapping-ready; placeholder-text:"本方户名"; horizontal-stretch:1;}
  LineEdit {text <=> root.map-owner-cards; enabled:root.mapping-ready; placeholder-text:"关联卡号(多卡须显式填入)"; horizontal-stretch:2;}
@@ -124,42 +168,46 @@ export component Desk inherits Window {
  Button {text:"存标准表"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_export");}}
  }
 
- // 第 4 行：P2 多候选并列复核（任选候选、填复核理由、确认同一笔 / 标为不同笔 / 撤销）
- HorizontalLayout {x:24px; y:140px; width:1112px; height:26px; spacing:6px; visible:!root.canvas-maximized;
+ // 第 6 行：P2 多候选并列复核
+ HorizontalLayout {x:24px; y:188px; width:1112px; height:24px; spacing:5px; visible:!root.canvas-maximized;
  Button {text:"查看候选"; enabled:!root.busy; clicked=>{root.action("review");}}
  Button {text:"上一对"; enabled:!root.busy && root.cand-ready; clicked=>{root.action("cand_prev");}}
  Button {text:"下一对"; enabled:!root.busy && root.cand-ready; clicked=>{root.action("cand_next");}}
- Text {text:root.cand-label; vertical-alignment:center; color:#224861; font-size:12px; width:68px;}
+ Text {text:root.cand-label; vertical-alignment:center; color:#224861; font-size:12px; width:64px;}
  LineEdit {text <=> root.review-reason; placeholder-text:"复核理由（可选，随复核决定持久保存）"; horizontal-stretch:2;}
  Button {text:"确认同一笔"; enabled:!root.busy && root.cand-ready; clicked=>{root.action("confirm");}}
  Button {text:"标为不同笔"; enabled:!root.busy && root.cand-ready; clicked=>{root.action("distinct");}}
  Button {text:"撤销复核"; enabled:!root.busy && root.can-undo; clicked=>{root.action("undo_review");}}
  }
 
- // 第 5 行：锚点任务与批次管理 + P0 诊断
- HorizontalLayout {x:24px; y:170px; width:1112px; height:26px; spacing:6px; visible:!root.canvas-maximized;
- LineEdit {text <=> root.task-name; placeholder-text:"任务名"; width:96px;}
+ // 第 7 行：P4 持久任务（固定范围/影响预检/重跑差异/单任务画布保存）+ 物理删除 + P0 诊断
+ HorizontalLayout {x:24px; y:216px; width:1112px; height:24px; spacing:5px; visible:!root.canvas-maximized;
+ LineEdit {text <=> root.task-name; placeholder-text:"任务名"; width:84px;}
  LineEdit {text <=> root.anchor-id; placeholder-text:"锚点行 ID（批次摘要:物理行号）"; horizontal-stretch:2;}
  Button {text:"保存锚点"; enabled:!root.busy; clicked=>{root.action("task_save");}}
+ Button {text: root.task-needs-refresh ? "影响预检*" : "影响预检"; enabled:!root.busy; clicked=>{root.action("task_impact");}}
  Button {text:"运行任务"; enabled:!root.busy; clicked=>{root.action("task_run");}}
- Button {text: root.delete-armed ? "确认删末批" : "删末批"; enabled:!root.busy && root.has-batch; clicked=>{root.action("delete_last");}}
+ Button {text:"存画布"; enabled:!root.busy; clicked=>{root.action("canvas_save");}}
+ Button {text: root.delete-armed ? "确认物理删末批" : "删末批"; enabled:!root.busy && root.has-batch; clicked=>{root.action("delete_last");}}
  Button {text:"环境诊断"; enabled:!root.busy; clicked=>{root.action("probe");}}
  Button {text:"加密库自检"; enabled:!root.busy; clicked=>{root.action("crypto");}}
  }
 
- // 第 6 行：P3 / P3.1 组合筛选（关键字、起止公历日期、最小/最大金额，校验错误保留原画布）
- HorizontalLayout {x:24px; y: root.canvas-maximized ? 50px : 200px; width:1112px; height:26px; spacing:6px;
+ // 第 8 行：P3.1 / P4 组合筛选（含无卡账户级单筛与按已确认人员折叠视图）
+ HorizontalLayout {x:24px; y: root.canvas-maximized ? 48px : 244px; width:1112px; height:24px; spacing:5px;
  LineEdit {text <=> root.filter-query; placeholder-text:"筛选 账号/户名/参考号/摘要（绝不用姓名连边）"; horizontal-stretch:3;}
- LineEdit {text <=> root.filter-date-from; placeholder-text:"起日 YYYY-MM-DD"; width:112px;}
- LineEdit {text <=> root.filter-date-to; placeholder-text:"止日 YYYY-MM-DD"; width:112px;}
- LineEdit {text <=> root.filter-min-amt; placeholder-text:"最小元"; width:84px;}
- LineEdit {text <=> root.filter-max-amt; placeholder-text:"最大元"; width:84px;}
+ LineEdit {text <=> root.filter-date-from; placeholder-text:"起日 YYYY-MM-DD"; width:104px;}
+ LineEdit {text <=> root.filter-date-to; placeholder-text:"止日 YYYY-MM-DD"; width:104px;}
+ LineEdit {text <=> root.filter-min-amt; placeholder-text:"最小元"; width:72px;}
+ LineEdit {text <=> root.filter-max-amt; placeholder-text:"最大元"; width:72px;}
  Button {text:"筛选"; enabled:!root.busy; clicked=>{root.action("filter_apply");}}
  Button {text:"清筛选"; enabled:!root.busy; clicked=>{root.action("filter_clear");}}
+ Button {text: root.blank-card-only ? "空卡筛:开" : "空卡筛:关"; enabled:!root.busy; clicked=>{root.action("toggle_blank_card");}}
+ Button {text: root.fold-by-principal ? "按人折叠:开" : "按人折叠:关"; enabled:!root.busy; clicked=>{root.action("toggle_fold_principal");}}
  }
 
- // 第 7 行：P3.1 节点显隐、单点/全部解固、撤销移动、主动整理布局、缩放与画布最大化/恢复
- HorizontalLayout {x:24px; y: root.canvas-maximized ? 80px : 230px; width:1112px; height:26px; spacing:6px;
+ // 第 9 行：P3.1 节点显隐、单点/全部解固、撤销移动、主动整理布局、缩放与画布最大化/恢复
+ HorizontalLayout {x:24px; y: root.canvas-maximized ? 76px : 272px; width:1112px; height:24px; spacing:5px;
  Button {text:"隐节点"; enabled:!root.busy && root.can-hide-node; clicked=>{root.action("hide_node");}}
  Button {text:root.hidden-label; enabled:!root.busy && root.has-hidden-nodes; clicked=>{root.action("show_all_nodes");}}
  Button {text:"解固此点"; enabled:!root.busy && root.can-unpin-node; clicked=>{root.action("unpin_node");}}
@@ -167,14 +215,14 @@ export component Desk inherits Window {
  Button {text:"撤销移动"; enabled:!root.busy && root.can-undo-move; clicked=>{root.action("undo_move");}}
  Button {text:"整理布局"; enabled:!root.busy; clicked=>{root.action("tidy_layout");}}
  Rectangle {horizontal-stretch:1; background:transparent;}
- Button {text:"-"; width:30px; enabled:!root.busy; clicked=>{root.action("zoom_out");}}
- Button {text:root.zoom-label; width:58px; enabled:!root.busy; clicked=>{root.action("zoom_reset");}}
- Button {text:"+"; width:30px; enabled:!root.busy; clicked=>{root.action("zoom_in");}}
+ Button {text:"-"; width:28px; enabled:!root.busy; clicked=>{root.action("zoom_out");}}
+ Button {text:root.zoom-label; width:54px; enabled:!root.busy; clicked=>{root.action("zoom_reset");}}
+ Button {text:"+"; width:28px; enabled:!root.busy; clicked=>{root.action("zoom_in");}}
  Button {text: root.canvas-maximized ? "恢复画布" : "最大化画布"; enabled:!root.busy; clicked=>{root.action("toggle_canvas_max");}}
  }
 
- // P3 / P3.1 关系图画布区（支持碰撞体自由拖动、偏移保持、滚轮定点缩放、双击/单击下钻与最大化）
- Rectangle {x:24px; y: root.canvas-maximized ? 110px : 260px; width:1112px; height: root.canvas-maximized ? 640px : 256px; background:white; border-radius:8px; border-width:1px; border-color:#d5e1e8; clip:true;
+ // 关系图画布区（支持碰撞体自由拖动、偏移保持、滚轮定点缩放、单击下钻与单任务画布持久化）
+ Rectangle {x:24px; y: root.canvas-maximized ? 104px : 300px; width:1112px; height: root.canvas-maximized ? 680px : 256px; background:white; border-radius:8px; border-width:1px; border-color:#d5e1e8; clip:true;
  Image {source:root.links; width:100%; height:100%;}
  for m in root.marks : Rectangle {
  x:m.px * 1px; y:m.py * 1px; width:m.pw * 1px; height:m.ph * 1px;
@@ -216,9 +264,9 @@ export component Desk inherits Window {
  }
 
  // 三层独立统计与截断提示栏（最大化时贴底可见）
- Text {x:26px; y: root.canvas-maximized ? 754px : 520px; width:1108px; height:18px; text:root.tier-stats; font-size:12px; color:#105369; font-weight:600; overflow:elide;}
- Text {x:26px; y:540px; width:1108px; height:18px; text:root.detail-title; font-size:13px; color:#224861; overflow:elide; visible:!root.canvas-maximized;}
- TextEdit {x:24px; y:560px; width:1112px; height:210px; text:root.detail; read-only:true; visible:!root.canvas-maximized;}
+ Text {x:26px; y: root.canvas-maximized ? 790px : 560px; width:1108px; height:18px; text:root.tier-stats; font-size:12px; color:#105369; font-weight:600; overflow:elide;}
+ Text {x:26px; y:580px; width:1108px; height:18px; text:root.detail-title; font-size:13px; color:#224861; overflow:elide; visible:!root.canvas-maximized;}
+ TextEdit {x:24px; y:600px; width:1112px; height:226px; text:root.detail; read-only:true; visible:!root.canvas-maximized;}
 }
 }
 
@@ -247,17 +295,23 @@ struct UiState {
     backend: String,
     font_info: String,
     staged_preview_seq: Option<u64>,
+    staged_import_merge_principal_id: Option<String>,
+    staged_ref_seq: Option<u64>,
     staged_mapping_seq: Option<u64>,
     mapping_sheet_count: usize,
     mapping_selected_sheet: usize,
     mapping_reverse: bool,
     last_snapshot: Option<Snapshot>,
     active_task_events: Option<Vec<Event>>,
+    active_task_name: String,
     selected_candidate: usize,
     last_batch_hash: Option<String>,
     last_batch_owner: String,
     delete_armed_hash: Option<String>,
-    // P3 / P3.1 独立视图状态与投影/详情缓存（拖动仅更新几何，不重跑投影或扫描事件）
+    unlink_armed_hash: Option<String>,
+    pending_merge_principal_id: Option<String>,
+    prin_is_org: bool,
+    // P3 / P3.1 / P4 独立视图状态与投影/详情缓存（拖动仅更新几何，不重跑投影或扫描事件）
     filter: GraphFilter,
     hidden_nodes: BTreeSet<String>,
     layout_state: CanvasLayoutState,
@@ -279,16 +333,22 @@ impl UiState {
             backend,
             font_info,
             staged_preview_seq: None,
+            staged_import_merge_principal_id: None,
+            staged_ref_seq: None,
             staged_mapping_seq: None,
             mapping_sheet_count: 0,
             mapping_selected_sheet: 0,
             mapping_reverse: false,
             last_snapshot: None,
             active_task_events: None,
+            active_task_name: String::new(),
             selected_candidate: 0,
             last_batch_hash: None,
             last_batch_owner: String::new(),
             delete_armed_hash: None,
+            unlink_armed_hash: None,
+            pending_merge_principal_id: None,
+            prin_is_org: false,
             filter: GraphFilter::default(),
             hidden_nodes: BTreeSet::new(),
             layout_state: CanvasLayoutState::default(),
@@ -302,6 +362,37 @@ impl UiState {
             canvas_maximized: false,
             drag: DragMode::None,
         }
+    }
+
+    fn export_canvas_state(&self) -> TaskCanvasState {
+        let project_id = self
+            .last_snapshot
+            .as_ref()
+            .map(|s| s.active_project_id.clone())
+            .unwrap_or_else(|| DEFAULT_PROJECT_ID.to_owned());
+        TaskCanvasState {
+            project_id,
+            task_name: self.active_task_name.clone(),
+            pinned_positions: self.layout_state.pinned_positions.clone(),
+            hidden_nodes: self.hidden_nodes.clone(),
+            zoom: self.viewport.zoom,
+            pan_x: self.viewport.pan_x,
+            pan_y: self.viewport.pan_y,
+            fold_by_principal: self.filter.fold_by_principal,
+            selected_events: Vec::new(),
+        }
+    }
+
+    fn apply_restored_canvas(&mut self, canvas: &TaskCanvasState) {
+        self.layout_state.clear_all();
+        self.layout_state.pinned_positions = canvas.pinned_positions.clone();
+        self.hidden_nodes = canvas.hidden_nodes.clone();
+        self.viewport.zoom = canvas.zoom.clamp(0.35, 2.50);
+        self.viewport.pan_x = canvas.pan_x;
+        self.viewport.pan_y = canvas.pan_y;
+        self.filter.fold_by_principal = canvas.fold_by_principal;
+        self.selected = None;
+        self.drag = DragMode::None;
     }
 
     fn get_or_format_node_detail(&mut self, id: &str) -> Option<String> {
@@ -456,6 +547,8 @@ fn paint_viewport(w: &Desk, ui: &UiState) {
     w.set_has_pinned_nodes(ui.layout_state.pinned_count() > 0);
     w.set_can_undo_move(ui.layout_state.can_undo());
     w.set_canvas_maximized(ui.canvas_maximized);
+    w.set_blank_card_only(ui.filter.card_filter == CardFilter::BlankCardOnly);
+    w.set_fold_by_principal(ui.filter.fold_by_principal);
 }
 
 /// 重建三层投影与纯 Rust 场景（仅在数据/任务/筛选/显隐变化时调用，保持所有已固定节点坐标不变）。
@@ -464,11 +557,12 @@ fn rebuild_graph_view(w: &Desk, ui: &mut UiState, refit_viewport: bool) {
         let Some(snap) = ui.last_snapshot.as_ref() else {
             return;
         };
-        let proj = project_three_tier(
+        let proj = project_three_tier_with_identity(
             &snap.events,
             ui.active_task_events.as_deref(),
             &ui.filter,
             &ui.hidden_nodes,
+            &snap.identity_ctx,
         );
         (
             snap.batches.len(),
@@ -489,12 +583,17 @@ fn rebuild_graph_view(w: &Desk, ui: &mut UiState, refit_viewport: bool) {
     }
     w.set_stats(
         format!(
-            "批次 {}  观察 {}  隔离 {}  可见边 {}  候选 {}",
+            "批次 {}  观察 {}  隔离 {}  可见边 {}  候选 {}  人/账/卡 {}/{}/{}",
             batch_len,
             row_count,
             quarantined_len,
             proj.visible_edges.len(),
             cand_len,
+            ui.last_snapshot.as_ref().map_or(0, |s| s.principals.len()),
+            ui.last_snapshot.as_ref().map_or(0, |s| s.accounts.len()),
+            ui.last_snapshot
+                .as_ref()
+                .map_or(0, |s| s.account_cards.len()),
         )
         .into(),
     );
@@ -524,6 +623,48 @@ fn sync_candidate_controls(w: &Desk, ui: &mut UiState) {
     w.set_can_undo(dec_count > 0);
 }
 
+fn clear_project_ui_state(w: &Desk, ui: &mut UiState, had_prev_snapshot: bool, is_db_switch: bool) {
+    w.set_anchor_id("".into());
+    if had_prev_snapshot {
+        w.set_task_name("".into());
+    }
+    if is_db_switch {
+        w.set_db_key("".into());
+    }
+    // 清除上一项目的筛选、人员输入、跨项目引用、复核理由、映射框与画布交互残留
+    ui.filter = GraphFilter::default();
+    w.set_filter_query("".into());
+    w.set_filter_date_from("".into());
+    w.set_filter_date_to("".into());
+    w.set_filter_min_amt("".into());
+    w.set_filter_max_amt("".into());
+    w.set_blank_card_only(false);
+    w.set_fold_by_principal(false);
+
+    ui.prin_is_org = false;
+    w.set_prin_is_org(false);
+    w.set_prin_name("".into());
+    w.set_prin_id_num("".into());
+    w.set_prin_extra("".into());
+
+    w.set_ref_purpose("".into());
+    w.set_review_reason("".into());
+    w.set_map_owner("".into());
+    w.set_map_owner_name("".into());
+    w.set_map_owner_cards("".into());
+    w.set_map_overrides("".into());
+
+    ui.selected_candidate = 0;
+    ui.hidden_nodes.clear();
+    ui.layout_state.clear_all();
+    ui.selected = None;
+    ui.drag = DragMode::None;
+    ui.node_detail_cache.clear();
+    ui.edge_detail_cache.clear();
+    ui.active_task_name.clear();
+    ui.active_task_events = None;
+}
+
 fn render_snapshot(
     w: &Desk,
     ui: &mut UiState,
@@ -531,7 +672,16 @@ fn render_snapshot(
     task_events: Option<Vec<Event>>,
     refit_viewport: bool,
 ) {
-    w.set_mode_label(format!("{} · 修订 {}", snap.mode.label(), snap.revision).into());
+    w.set_mode_label(
+        format!(
+            "{} · 项目 {} · 修订 {}",
+            snap.mode.label(),
+            snap.active_project_id,
+            snap.revision
+        )
+        .into(),
+    );
+    w.set_project_id(snap.active_project_id.as_str().into());
     ui.last_batch_hash = snap.last_batch_hash.clone();
     ui.last_batch_owner = snap
         .batches
@@ -539,17 +689,25 @@ fn render_snapshot(
         .map(|b| b.owner.clone())
         .unwrap_or_default();
     w.set_has_batch(ui.last_batch_hash.is_some());
+    w.set_task_needs_refresh(snap.tasks.iter().any(|t| t.needs_refresh));
 
-    if w.get_anchor_id().is_empty() {
-        if let Some(anchor) = &snap.first_inflow_row_id {
-            w.set_anchor_id(anchor.as_str().into());
-        }
-    }
-    if let Some(first_task) = snap.tasks.first() {
-        if w.get_task_name().is_empty() {
+    // 显示当前激活任务或所选任务的真实锚点，而非总是覆盖为首个任务的锚点
+    if !ui.active_task_name.is_empty() {
+        w.set_task_name(ui.active_task_name.as_str().into());
+    } else if w.get_task_name().trim().is_empty() {
+        if let Some(first_task) = snap.tasks.first() {
             w.set_task_name(first_task.name.as_str().into());
         }
-        if let Some(anchor) = &first_task.anchor {
+    }
+    let target_task_name = if !ui.active_task_name.is_empty() {
+        ui.active_task_name.clone()
+    } else {
+        w.get_task_name().trim().to_owned()
+    };
+    if let Some(matched_task) = snap.tasks.iter().find(|t| t.name == target_task_name) {
+        w.set_anchor_id(matched_task.anchor.as_deref().unwrap_or("").into());
+    } else if w.get_anchor_id().trim().is_empty() {
+        if let Some(anchor) = &snap.first_inflow_row_id {
             w.set_anchor_id(anchor.as_str().into());
         }
     }
@@ -564,8 +722,13 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
         return;
     }
     w.set_busy(false);
-    ui.delete_armed_hash = None;
-    w.set_delete_armed(false);
+    // DiagnosticText 可能来自删除/解除引用影响预估，此时保留 armed 状态以支持二次点击确认
+    if !matches!(resp.result, Ok(ResponseBody::DiagnosticText { .. })) {
+        ui.delete_armed_hash = None;
+        w.set_delete_armed(false);
+        ui.unlink_armed_hash = None;
+        w.set_unlink_armed(false);
+    }
 
     match resp.result {
         Ok(ResponseBody::Updated {
@@ -573,37 +736,105 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
             mut message,
             review_mode,
             task_events,
+            active_task_name,
+            run_diff,
+            restored_canvas,
+            pending_merge_principal_id,
         }) => {
             ui.staged_preview_seq = None;
+            ui.staged_import_merge_principal_id = None;
+            ui.staged_ref_seq = None;
             ui.staged_mapping_seq = None;
             w.set_preview_ready(false);
+            w.set_import_merge_ready(false);
+            w.set_ref_preview_ready(false);
             w.set_mapping_ready(false);
             w.set_sheet_label("表 0/0".into());
-            let is_switch = resp.is_db_switch;
+            ui.pending_merge_principal_id = pending_merge_principal_id.clone();
+            w.set_pending_merge_ready(pending_merge_principal_id.is_some());
+            let prev_proj = ui
+                .last_snapshot
+                .as_ref()
+                .map(|s| s.active_project_id.clone());
+            let had_prev_snapshot = prev_proj.is_some();
+            let project_changed = prev_proj.as_deref() != Some(snapshot.active_project_id.as_str());
+            let is_switch = resp.is_db_switch || project_changed;
+            let prev_task_name = ui.active_task_name.clone();
             if is_switch {
-                w.set_anchor_id("".into());
-                w.set_db_key("".into());
-                ui.selected_candidate = 0;
-                ui.hidden_nodes.clear();
-                ui.layout_state.clear_all();
-                ui.selected = None;
+                clear_project_ui_state(w, ui, had_prev_snapshot, resp.is_db_switch);
             }
+            // 保持 active_task_name 与当前视图投影（任务 vs 全部关系）严格一致
+            let next_task_name = match active_task_name {
+                Some(tname) => tname,
+                None => {
+                    if task_events.is_some() {
+                        ui.active_task_name.clone()
+                    } else {
+                        String::new()
+                    }
+                }
+            };
+            let task_changed = !is_switch && next_task_name != prev_task_name;
+            ui.active_task_name = next_task_name;
+
+            let mut cleared_for_task_switch = false;
+            let has_restored = if let Some(ref canvas) = restored_canvas {
+                ui.apply_restored_canvas(canvas);
+                true
+            } else {
+                // 同项目任务切换且目标无已存画布时，清空上一任务/已存项目画布的固定点、隐藏点与撤销栈；
+                // 保留「首次在无已存画布的项目视图中拖动节点后保存并首跑任务」的操作习惯。
+                if task_changed
+                    && (!prev_task_name.is_empty() || snapshot.saved_project_canvas.is_some())
+                {
+                    ui.layout_state.clear_all();
+                    ui.hidden_nodes.clear();
+                    ui.selected = None;
+                    ui.drag = DragMode::None;
+                    ui.filter.fold_by_principal = false;
+                    cleared_for_task_switch = true;
+                }
+                false
+            };
             let has_task = task_events.is_some();
-            // 仅在切换库或首次无固定节点时自动适配视口；已有固定节点时保持原有视野和固定坐标！
-            let should_refit = is_switch || ui.layout_state.pinned_count() == 0;
+            // 若恢复了持久化的单任务/项目画布，则严格保持保存的缩放、平移、隐藏点与固定坐标，不覆盖视口！
+            let should_refit = !has_restored
+                && (is_switch || cleared_for_task_switch || ui.layout_state.pinned_count() == 0);
             render_snapshot(w, ui, &snapshot, task_events, should_refit);
+            if let Some(diff) = run_diff {
+                message = format!("{}\n{message}", diff.format_report());
+            }
             if ui.scene.truncation.truncated {
                 message.push('\n');
                 message.push_str(&ui.scene.truncation.reason);
             }
             let title = if has_task {
-                "任务重算结果（与 ledger run 一致；隐藏节点不改变任务输入）· 支持 Ctrl+A / Ctrl+C 复制"
+                "P4 任务重跑与真实差异（保留历史快照与稳定事件 ID；单任务画布可持久化）"
             } else if review_mode {
                 "多候选并列复核 · 选任意候选填理由后点「确认同一笔」「标为不同笔」或「撤销复核」"
+            } else if pending_merge_principal_id.is_some() {
+                "人员库同证件号人工确认 · 绝不静默合并，请核对后点「确认归并」"
             } else {
-                "证据与操作回执 · 点击节点/金额查看原行，拖动节点固定坐标，支持 Ctrl+A / Ctrl+C 复制"
+                "证据、项目与人员库回执 · 点击节点/金额查看原行，拖动节点固定坐标"
             };
             w.set_detail_title(title.into());
+            w.set_detail(message.into());
+        }
+        Ok(ResponseBody::CanvasSaved { snapshot, message }) => {
+            // 同任务或项目视图保存画布：仅刷新元数据与修订号，严格保持当前任务投影、隐藏点、固定点与视口不变！
+            w.set_mode_label(
+                format!(
+                    "{} · 项目 {} · 修订 {}",
+                    snapshot.mode.label(),
+                    snapshot.active_project_id,
+                    snapshot.revision
+                )
+                .into(),
+            );
+            w.set_task_needs_refresh(snapshot.tasks.iter().any(|t| t.needs_refresh));
+            ui.last_snapshot = Some(snapshot);
+            sync_candidate_controls(w, ui);
+            w.set_detail_title("画布视图已持久化（保持当前任务投影与视口不变）".into());
             w.set_detail(message.into());
         }
         Ok(ResponseBody::ImportPreviewed {
@@ -611,22 +842,38 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
             preview_seq,
             summary,
             duplicate_in_db,
+            same_id_principal,
             message,
         }) => {
             ui.staged_preview_seq = Some(preview_seq);
+            ui.staged_import_merge_principal_id =
+                same_id_principal.as_ref().map(|(id, _)| id.clone());
             w.set_preview_ready(true);
+            w.set_import_merge_ready(same_id_principal.is_some());
             render_snapshot(w, ui, &snapshot, ui.active_task_events.clone(), false);
             let dup_tag = if duplicate_in_db {
                 "重复批次（确认无新增）"
             } else {
                 "尚未写入"
             };
-            w.set_detail_title(
+            let title = if let Some((_, pname)) = same_id_principal {
+                format!(
+                    "开户页同证件命中已有主体「{pname}」· 请人工显式点「写入并归并」或「写入(拒归并)」"
+                )
+            } else {
                 format!(
                     "导入前预检（本方 {} · 有效 {} / 隔离 {} · {dup_tag}）· 请点「确认写入」或「取消导入」",
                     summary.owner, summary.row_count, summary.quarantined_count
                 )
-                .into(),
+            };
+            w.set_detail_title(title.into());
+            w.set_detail(message.into());
+        }
+        Ok(ResponseBody::ReferencePreviewed { ref_seq, message }) => {
+            ui.staged_ref_seq = Some(ref_seq);
+            w.set_ref_preview_ready(true);
+            w.set_detail_title(
+                "历史批次引用预检（尚未写入）· 请核对来源项目、期间与用途后点「确认引用」".into(),
             );
             w.set_detail(message.into());
         }
@@ -861,6 +1108,8 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
             date_to: w.get_filter_date_to().to_string(),
             min_amount,
             max_amount,
+            card_filter: ui.filter.card_filter.clone(),
+            fold_by_principal: ui.filter.fold_by_principal,
         };
         if let Err(err) = cand_filter.validate() {
             // 校验失败严格保留原筛选、原投影与原画布，绝不清空或改写！
@@ -1057,6 +1306,81 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
         }
         return;
     }
+    if action == "toggle_blank_card" {
+        ui.filter.card_filter = if ui.filter.card_filter == CardFilter::BlankCardOnly {
+            CardFilter::All
+        } else {
+            CardFilter::BlankCardOnly
+        };
+        ui.selected = None;
+        rebuild_graph_view(w, ui, ui.layout_state.pinned_count() == 0);
+        w.set_detail_title(
+            if ui.filter.card_filter == CardFilter::BlankCardOnly {
+                "P4 空卡号/无卡账户级流水单筛：已开启（避免结息/计息等账户级流水漏看）"
+            } else {
+                "P4 空卡号单筛：已关闭（显示全部卡号与无卡流水）"
+            }
+            .into(),
+        );
+        if let Some(proj) = &ui.projection {
+            w.set_detail(format_tier_stats(proj, &ui.scene, ui.hidden_nodes.len()).into());
+        }
+        return;
+    }
+    if action == "toggle_fold_principal" {
+        ui.filter.fold_by_principal = !ui.filter.fold_by_principal;
+        ui.selected = None;
+        rebuild_graph_view(w, ui, true);
+        w.set_detail_title(
+            if ui.filter.fold_by_principal {
+                "P4 按已确认主体折叠视图：已开启（仅改变视图，绝不修改任何原行观察）"
+            } else {
+                "P4 按已确认主体折叠视图：已关闭（恢复独立账户视图）"
+            }
+            .into(),
+        );
+        if let Some(proj) = &ui.projection {
+            w.set_detail(format_tier_stats(proj, &ui.scene, ui.hidden_nodes.len()).into());
+        }
+        return;
+    }
+    if action == "toggle_prin_kind" {
+        ui.prin_is_org = !ui.prin_is_org;
+        w.set_prin_is_org(ui.prin_is_org);
+        return;
+    }
+    if action == "project_list" {
+        send_cmd(w, ui, worker, Command::ListReferenceCatalog, true);
+        return;
+    }
+    if action == "unlink_last" {
+        let Some(hash) = ui.last_batch_hash.clone() else {
+            w.set_detail("当前项目没有已引用的批次可解除。".into());
+            return;
+        };
+        if ui.unlink_armed_hash.as_deref() != Some(hash.as_str()) {
+            ui.unlink_armed_hash = Some(hash.clone());
+            w.set_unlink_armed(true);
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::PreviewUnlinkBatch { batch_hash: hash },
+                true,
+            );
+            return;
+        }
+        ui.unlink_armed_hash = None;
+        w.set_unlink_armed(false);
+        send_cmd(
+            w,
+            ui,
+            worker,
+            Command::UnlinkBatch { batch_hash: hash },
+            true,
+        );
+        return;
+    }
     if action == "delete_last" {
         let Some(hash) = ui.last_batch_hash.clone() else {
             w.set_detail("当前工作库没有可删除的批次。".into());
@@ -1065,16 +1389,7 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
         if ui.delete_armed_hash.as_deref() != Some(hash.as_str()) {
             ui.delete_armed_hash = Some(hash.clone());
             w.set_delete_armed(true);
-            w.set_detail_title("删除本机批次二次确认（尚未删除）".into());
-            w.set_detail(
-                format!(
-                    "即将删除本机最新批次：\n  本方：{}\n  批次摘要：{hash}\n\
-                     将连带删除该批次观察、隔离待核行、相关复核决定与运行摘要。\n\
-                     若确认删除，请再次点击「确认删末批」；点击其他任意按钮可取消。",
-                    ui.last_batch_owner
-                )
-                .into(),
-            );
+            send_cmd(w, ui, worker, Command::PreviewDeleteBatch { hash }, true);
             return;
         }
         ui.delete_armed_hash = None;
@@ -1085,8 +1400,273 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
 
     ui.delete_armed_hash = None;
     w.set_delete_armed(false);
+    ui.unlink_armed_hash = None;
+    w.set_unlink_armed(false);
 
     match action {
+        "project_create" => {
+            let pid = w.get_project_id().trim().to_owned();
+            if pid.is_empty() {
+                w.set_detail("请在项目框输入新项目 ID（如 p2026）。".into());
+                return;
+            }
+            let name = format!("项目-{pid}");
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::CreateProject {
+                    id: pid,
+                    name,
+                    fiscal_year: None,
+                    description: "跨年独立项目".into(),
+                },
+                true,
+            );
+        }
+        "project_switch" => {
+            let pid = w.get_project_id().trim().to_owned();
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::SwitchProject { project_id: pid },
+                true,
+            );
+        }
+        "ref_preview" => {
+            let raw = w.get_ref_purpose().trim().to_owned();
+            let Some((prefix, purpose)) = raw.split_once('|') else {
+                w.set_detail(
+                    "必须按「唯一批次前缀|引用目的」格式填写（严禁空前缀默认选取最新批次或无用途引用），请先点「项目清单」查看最小目录。"
+                        .into(),
+                );
+                return;
+            };
+            let prefix = prefix.trim().to_owned();
+            let purpose = purpose.trim().to_owned();
+            if prefix.is_empty() || purpose.is_empty() {
+                w.set_detail("批次前缀与引用目的均不能为空。".into());
+                return;
+            }
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::PreviewReferenceBatch {
+                    batch_query: prefix,
+                    purpose,
+                },
+                true,
+            );
+        }
+        "ref_confirm" => {
+            let Some(ref_seq) = ui.staged_ref_seq else {
+                w.set_detail("请先填写「唯一批次前缀|引用目的」并点「预检引用」核对来源与期间后再点「确认引用」。".into());
+                return;
+            };
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::ConfirmReferenceBatch { ref_seq },
+                true,
+            );
+        }
+        "prin_show" => {
+            send_cmd(w, ui, worker, Command::ShowPersonnel, true);
+        }
+        "prin_register" => {
+            let name = w.get_prin_name().trim().to_owned();
+            let id_raw = w.get_prin_id_num().trim().to_owned();
+            let kind = if ui.prin_is_org { "org" } else { "person" };
+            let id_type = if id_raw.is_empty() {
+                String::new()
+            } else if ui.prin_is_org {
+                "统一社会信用代码".into()
+            } else {
+                "身份证".into()
+            };
+            w.set_prin_id_num("".into());
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::RegisterPrincipal {
+                    name,
+                    kind: kind.into(),
+                    id_type,
+                    id_number_raw: id_raw,
+                    phone_masked: String::new(),
+                    notes: String::new(),
+                    confirm_merge_principal_id: None,
+                },
+                true,
+            );
+        }
+        "prin_confirm_merge" => {
+            let Some(existing_id) = ui.pending_merge_principal_id.clone() else {
+                w.set_detail("当前没有待确认的同证件归并提示。".into());
+                return;
+            };
+            w.set_prin_id_num("".into());
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::ConfirmPrincipalMerge {
+                    existing_principal_id: existing_id,
+                },
+                true,
+            );
+        }
+        "prin_reject_merge" => {
+            w.set_prin_id_num("".into());
+            send_cmd(w, ui, worker, Command::RejectPrincipalMerge, true);
+        }
+        "acct_card_op" => {
+            let spec = w.get_prin_extra().trim().to_owned();
+            if let Some(rest) = spec.strip_prefix("解绑人:") {
+                let (aid, reason) = match rest.split_once(',') {
+                    Some((a, r)) => (a.trim().to_owned(), r.trim().to_owned()),
+                    None => (rest.trim().to_owned(), "界面撤销人员-账户关系".into()),
+                };
+                send_cmd(
+                    w,
+                    ui,
+                    worker,
+                    Command::UnlinkAccountFromPrincipal {
+                        account_id: aid,
+                        reason,
+                    },
+                    true,
+                );
+                return;
+            }
+            if let Some(rest) = spec.strip_prefix("补主号:") {
+                if let Some((aid, master)) = rest.split_once('=') {
+                    send_cmd(
+                        w,
+                        ui,
+                        worker,
+                        Command::BackfillMasterAccount {
+                            account_id: aid.trim().to_owned(),
+                            master_account: master.trim().to_owned(),
+                            source_basis: "界面补全主账号".into(),
+                            valid_from: String::new(),
+                            valid_to: String::new(),
+                        },
+                        true,
+                    );
+                    return;
+                }
+            }
+            if let Some(cid) = spec.strip_prefix("确认卡:") {
+                send_cmd(
+                    w,
+                    ui,
+                    worker,
+                    Command::ConfirmCard {
+                        card_id: cid.trim().to_owned(),
+                    },
+                    true,
+                );
+                return;
+            }
+            if let Some(cid) = spec.strip_prefix("撤销卡:") {
+                send_cmd(
+                    w,
+                    ui,
+                    worker,
+                    Command::RevokeCard {
+                        card_id: cid.trim().to_owned(),
+                        reason: "界面人工撤销".into(),
+                    },
+                    true,
+                );
+                return;
+            }
+            if let Some(rest) = spec.strip_prefix("绑卡:") {
+                let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+                if parts.len() >= 2 {
+                    send_cmd(
+                        w,
+                        ui,
+                        worker,
+                        Command::BindCard {
+                            account_id: parts[0].to_owned(),
+                            card_no: parts[1].to_owned(),
+                            valid_from: parts.get(2).copied().unwrap_or("").to_owned(),
+                            valid_to: parts.get(3).copied().unwrap_or("").to_owned(),
+                            source_basis: "界面登记卡账关系".into(),
+                        },
+                        true,
+                    );
+                    return;
+                }
+            }
+            // 默认格式：银行,账簿标识[,主账号[,人员ID]]
+            let parts: Vec<&str> = spec.split(',').map(str::trim).collect();
+            if parts.len() >= 2 {
+                let default_prin = ui
+                    .last_snapshot
+                    .as_ref()
+                    .and_then(|s| s.principals.last())
+                    .map(|p| p.id.clone());
+                let master_opt = parts
+                    .get(2)
+                    .copied()
+                    .filter(|s| !s.is_empty() && *s != "-")
+                    .map(str::to_owned);
+                let prin_opt = parts
+                    .get(3)
+                    .copied()
+                    .filter(|s| !s.is_empty() && *s != "-")
+                    .map(str::to_owned)
+                    .or(default_prin);
+                send_cmd(
+                    w,
+                    ui,
+                    worker,
+                    Command::RegisterAccount {
+                        ledger_key: parts[1].to_owned(),
+                        bank_name: parts[0].to_owned(),
+                        account_name: w.get_prin_name().trim().to_owned(),
+                        master_account: master_opt,
+                        principal_id: prin_opt,
+                        source_basis: "界面人工登记".into(),
+                    },
+                    true,
+                );
+            } else {
+                w.set_detail(
+                    "请输入操作格式：\n\
+                     - 登记账户：银行名,账簿标识[,主账号[,人员ID]]\n\
+                     - 补主账号：补主号:账户ID=主账号\n\
+                     - 绑定卡号：绑卡:账户ID,卡号[,起日,止日]\n\
+                     - 确认卡号：确认卡:卡ID\n\
+                     - 撤销卡号：撤销卡:卡ID"
+                        .into(),
+                );
+            }
+        }
+        "task_impact" => {
+            let name = w.get_task_name().to_string();
+            send_cmd(w, ui, worker, Command::CheckTaskImpact { name }, true);
+        }
+        "canvas_save" => {
+            // 仅保存当前激活视角对应的画布：任务视图存该任务名，全部关系视图存项目默认画布（""），绝不误写旧任务
+            let task_name = ui.active_task_name.clone();
+            let mut canvas = ui.export_canvas_state();
+            canvas.task_name = task_name.clone();
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::SaveCanvas { task_name, canvas },
+                true,
+            );
+        }
         "db_demo" => {
             let fixture_a = probe::resolve_fixture("A.xlsx");
             w.set_source(fixture_a.to_string_lossy().as_ref().into());
@@ -1231,8 +1811,47 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
             };
             send_cmd(w, ui, worker, Command::CommitImport { preview_seq }, true);
         }
+        "commit_merge" => {
+            let (Some(preview_seq), Some(pid)) = (
+                ui.staged_preview_seq,
+                ui.staged_import_merge_principal_id.clone(),
+            ) else {
+                w.set_detail("当前没有待归并确认的导入预检。".into());
+                return;
+            };
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::CommitImportWithIdentity {
+                    preview_seq,
+                    decision: ImportIdentityDecision::ConfirmMergePrincipal(pid),
+                },
+                true,
+            );
+        }
+        "commit_reject_merge" => {
+            let Some(preview_seq) = ui.staged_preview_seq else {
+                w.set_detail("当前没有待处理的导入预检。".into());
+                return;
+            };
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::CommitImportWithIdentity {
+                    preview_seq,
+                    decision: ImportIdentityDecision::RejectMerge,
+                },
+                true,
+            );
+        }
         "cancel" => {
-            send_cmd(w, ui, worker, Command::CancelImport, true);
+            if ui.staged_ref_seq.is_some() {
+                send_cmd(w, ui, worker, Command::CancelReferenceBatch, true);
+            } else {
+                send_cmd(w, ui, worker, Command::CancelImport, true);
+            }
         }
         "quarantine" => {
             send_cmd(w, ui, worker, Command::ShowQuarantine, true);
@@ -1498,25 +2117,42 @@ fn main() -> Res<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn init_test_slint_desk() -> (
+    std::sync::MutexGuard<'static, ()>,
+    Desk,
+    Rc<slint::platform::software_renderer::MinimalSoftwareWindow>,
+) {
+    use slint::platform::{
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+        Platform, PlatformError, WindowAdapter,
+    };
+    static SLINT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    thread_local! {
+        static LAST_WIN: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+    }
+    struct TestHost;
+    impl Platform for TestHost {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            LAST_WIN.with(|slot| *slot.borrow_mut() = Some(win.clone()));
+            Ok(win)
+        }
+    }
+    let guard = SLINT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = slint::platform::set_platform(Box::new(TestHost));
+    let w = Desk::new().unwrap();
+    let win = LAST_WIN
+        .with(|slot| slot.borrow_mut().take())
+        .expect("MinimalSoftwareWindow created by TestHost");
+    (guard, w, win)
+}
+
 #[test]
 fn desk_flow() {
     let font_info = demo_font();
-    use slint::{
-        platform::{
-            software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
-            Platform, PlatformError, WindowAdapter,
-        },
-        Model, Rgb8Pixel,
-    };
-    struct Host(Rc<MinimalSoftwareWindow>);
-    impl Platform for Host {
-        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-            Ok(self.0.clone())
-        }
-    }
-    let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Host(win.clone()))).unwrap();
-    let w = Desk::new().unwrap();
+    use slint::{Model, Rgb8Pixel};
+    let (_slint_guard, w, win) = init_test_slint_desk();
     let mut ui = UiState::new("离屏测试".into(), font_info);
     let (tx, rx) = std::sync::mpsc::channel::<Response>();
     let mut worker = WorkerHandle::spawn(move |resp| {
@@ -1710,15 +2346,96 @@ fn desk_flow() {
     assert!(w.get_canvas_maximized());
     assert_eq!(ui.viewport.height, CANVAS_H_MAX);
     w.show().unwrap();
-    win.set_size(slint::PhysicalSize::new(1160, 780));
+    win.set_size(slint::PhysicalSize::new(1160, 836));
     win.request_redraw();
-    let mut pixels = vec![Rgb8Pixel::new(0, 0, 0); 1160 * 780];
+    let mut pixels = vec![Rgb8Pixel::new(0, 0, 0); 1160 * 836];
     assert!(win.draw_if_needed(|r| {
         r.render(&mut pixels, 1160);
     }));
     dispatch_action(&w, &mut ui, &worker, "toggle_canvas_max");
     assert!(!w.get_canvas_maximized());
     assert_eq!(ui.viewport.height, CANVAS_H);
+
+    // P4 UI 验证：保存任务画布 -> 切新项目验证隔离 -> 切回重跑恢复画布固定点/缩放平移并仍可自由拖动 -> 人员登记脱敏
+    let saved_a = ui.scene.node_by_id("A").unwrap().clone();
+    let saved_zoom = ui.viewport.zoom;
+    let saved_pan_x = ui.viewport.pan_x;
+    let saved_pan_y = ui.viewport.pan_y;
+    step(&w, &mut ui, &worker, "canvas_save");
+    assert!(w.get_detail().contains("已保存"));
+
+    w.set_project_id("p_ui_2026".into());
+    step(&w, &mut ui, &worker, "project_create");
+    assert!(w.get_stats().contains("观察 0"));
+
+    w.set_project_id("default".into());
+    step(&w, &mut ui, &worker, "project_switch");
+    assert!(w.get_stats().contains("观察 7"));
+    step(&w, &mut ui, &worker, "task_run");
+    let restored_a = ui.scene.node_by_id("A").unwrap().clone();
+    assert!(restored_a.pinned);
+    assert!((restored_a.wx - saved_a.wx).abs() < 0.1);
+    assert!((restored_a.wy - saved_a.wy).abs() < 0.1);
+    assert!((ui.viewport.zoom - saved_zoom).abs() < 1e-2);
+    assert!((ui.viewport.pan_x - saved_pan_x).abs() < 0.5);
+    assert!((ui.viewport.pan_y - saved_pan_y).abs() < 0.5);
+
+    // 恢复后的固定节点仍可自由拖动
+    let (ra_sx, ra_sy) = ui.viewport.world_to_screen(restored_a.wx, restored_a.wy);
+    handle_canvas_pointer(&w, &mut ui, "down", ra_sx, ra_sy);
+    handle_canvas_pointer(&w, &mut ui, "move", ra_sx + 15.0, ra_sy);
+    handle_canvas_pointer(&w, &mut ui, "up", ra_sx + 15.0, ra_sy);
+    assert!((ui.scene.node_by_id("A").unwrap().wx - restored_a.wx).abs() > 5.0);
+
+    // 人员登记遮蔽输入清空 + 脱敏显示 + 同证件号强提示人工归并（不重新填证件框直接点「确认归并」，绝不新建重复主体！）
+    let raw_id_ui = "110101199204047890";
+    w.set_prin_name("测试人员甲".into());
+    w.set_prin_id_num(raw_id_ui.into());
+    step(&w, &mut ui, &worker, "prin_register");
+    assert!(w.get_prin_id_num().is_empty());
+    assert!(!w.get_detail().contains(raw_id_ui));
+    assert!(w.get_detail().contains("1101**********7890"));
+    assert_eq!(ui.last_snapshot.as_ref().unwrap().principals.len(), 1);
+    w.set_prin_id_num(raw_id_ui.into());
+    step(&w, &mut ui, &worker, "prin_register");
+    assert!(w.get_pending_merge_ready());
+    assert!(w.get_prin_id_num().is_empty());
+    assert!(!w.get_detail().contains(raw_id_ui));
+    // 关键回归：此时 prin-id-num 已为空，直接点「确认归并」必须归入原主体且总数仍为 1！
+    step(&w, &mut ui, &worker, "prin_confirm_merge");
+    assert!(!w.get_pending_merge_ready());
+    assert!(w.get_detail().contains("已人工确认归并"));
+    assert_eq!(ui.last_snapshot.as_ref().unwrap().principals.len(), 1);
+
+    // 切换机构类型登记 + 拒绝归并 + 账户-人员关系撤销
+    dispatch_action(&w, &mut ui, &worker, "toggle_prin_kind");
+    assert!(w.get_prin_is_org());
+    let org_code = "91110000MA0012345X";
+    w.set_prin_name("合成建工有限公司".into());
+    w.set_prin_id_num(org_code.into());
+    step(&w, &mut ui, &worker, "prin_register");
+    assert!(!w.get_detail().contains(org_code));
+    assert!(w.get_detail().contains("机构"));
+    assert_eq!(ui.last_snapshot.as_ref().unwrap().principals.len(), 2);
+    w.set_prin_id_num(org_code.into());
+    step(&w, &mut ui, &worker, "prin_register");
+    assert!(w.get_pending_merge_ready());
+    step(&w, &mut ui, &worker, "prin_reject_merge");
+    assert!(!w.get_pending_merge_ready());
+    assert_eq!(ui.last_snapshot.as_ref().unwrap().principals.len(), 2);
+
+    // 登记账户并撤销人员-账户关系
+    w.set_prin_extra("工行,A,A".into());
+    step(&w, &mut ui, &worker, "acct_card_op");
+    let acct_id_ui = ui.last_snapshot.as_ref().unwrap().accounts[0].id.clone();
+    assert!(ui.last_snapshot.as_ref().unwrap().accounts[0]
+        .principal_id
+        .is_some());
+    w.set_prin_extra(format!("解绑人:{acct_id_ui},测试撤销").into());
+    step(&w, &mut ui, &worker, "acct_card_op");
+    assert!(ui.last_snapshot.as_ref().unwrap().accounts[0]
+        .principal_id
+        .is_none());
 
     // 复位视口并执行完整离屏软件渲染验证
     dispatch_action(&w, &mut ui, &worker, "zoom_reset");
@@ -1728,7 +2445,7 @@ fn desk_flow() {
     }));
     assert!(pixels.iter().any(|p| p.r == 24 && p.g == 76 && p.b == 102));
     if let Ok(path) = std::env::var("TRACE_TEST_PPM") {
-        let mut out = b"P6\n1160 780\n255\n".to_vec();
+        let mut out = b"P6\n1160 836\n255\n".to_vec();
         for p in pixels {
             out.extend([p.r, p.g, p.b]);
         }
@@ -1739,7 +2456,7 @@ fn desk_flow() {
 
 #[test]
 fn p31_tier_stats_and_own_ledger_consistency_under_truncation_and_filter() {
-    use trace_core::{resolve_events, MatchConfig, Row, RowMeta};
+    use trace_core::{project_three_tier, resolve_events, MatchConfig, Row, RowMeta};
 
     // 1. 42 点 41 条各 1 元星形 -> 状态栏必须准确展示已绘制 39 笔 39.00 元与未绘制 2 笔 2.00 元，项目/任务/筛选不变
     let mut star_rows = Vec::new();
@@ -1822,4 +2539,257 @@ fn p31_tier_stats_and_own_ledger_consistency_under_truncation_and_filter() {
     let marks = build_marks(&l_scene, &vp, None);
     let yi_mark = marks.iter().find(|m| m.node && m.label == "乙").unwrap();
     assert!(yi_mark.own_ledger, "筛选后乙节点 own_ledger 标记不应退化");
+}
+
+#[test]
+fn p4_dual_task_canvas_isolation_and_reopen_slint() {
+    let font_info = demo_font();
+    let (_slint_guard, w, _win) = init_test_slint_desk();
+    let mut ui = UiState::new("离屏双任务隔离测试".into(), font_info);
+    let (tx, rx) = std::sync::mpsc::channel::<Response>();
+    let mut worker = WorkerHandle::spawn(move |resp| {
+        let _ = tx.send(resp);
+    });
+
+    let step = |w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &str| {
+        dispatch_action(w, ui, worker, action);
+        let resp = rx.recv().unwrap();
+        apply_response(w, ui, resp);
+    };
+
+    let db_path = std::env::temp_dir().join(format!(
+        "shenqianqian-p4-dual-task-slint-{}-{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    let key = "p4-dual-task-key";
+
+    // 1. 新建持久加密库，导入 A + B 并确认两对镜像
+    w.set_db_path(db_path.to_string_lossy().as_ref().into());
+    w.set_db_key(key.into());
+    step(&w, &mut ui, &worker, "db_create");
+    assert!(w.get_stats().contains("观察 0"));
+
+    step(&w, &mut ui, &worker, "preview_a");
+    step(&w, &mut ui, &worker, "commit");
+    step(&w, &mut ui, &worker, "preview_b");
+    step(&w, &mut ui, &worker, "commit");
+    step(&w, &mut ui, &worker, "review");
+    for _ in 0..2 {
+        step(&w, &mut ui, &worker, "confirm");
+    }
+    step(&w, &mut ui, &worker, "all");
+
+    // 选取两个不同任务的真实锚点：t1 = A 到账 (G->A)，t2 = B 到账 (A->B)
+    let snap = ui.last_snapshot.as_ref().unwrap();
+    let anchor_t1 = snap
+        .rows
+        .iter()
+        .find(|r| r.owner == "A" && r.dst == "A")
+        .expect("A inflow anchor")
+        .id
+        .clone();
+    let anchor_t2 = snap
+        .rows
+        .iter()
+        .find(|r| r.owner == "B" && r.dst == "B")
+        .expect("B inflow anchor")
+        .id
+        .clone();
+    assert_ne!(anchor_t1, anchor_t2);
+
+    // 2. 在同一项目下分别保存任务 t1 与 t2；保存 t2 后锚点框必须显示 t2 的真实锚点而非 t1
+    w.set_task_name("t1".into());
+    w.set_anchor_id(anchor_t1.as_str().into());
+    step(&w, &mut ui, &worker, "task_save");
+    assert_eq!(w.get_anchor_id().as_str(), anchor_t1.as_str());
+
+    w.set_task_name("t2".into());
+    w.set_anchor_id(anchor_t2.as_str().into());
+    step(&w, &mut ui, &worker, "task_save");
+    assert_eq!(w.get_anchor_id().as_str(), anchor_t2.as_str());
+
+    // 3. 运行 t1：拖动固定 A（产生撤销栈）、隐藏 C、缩放平移 -> 存画布后不丢任务投影、视口与隐藏/固定状态
+    w.set_task_name("t1".into());
+    step(&w, &mut ui, &worker, "task_run");
+    assert_eq!(ui.active_task_name, "t1");
+    assert_eq!(w.get_anchor_id().as_str(), anchor_t1.as_str());
+    let t1_event_count = ui.active_task_events.as_ref().expect("t1 events").len();
+    assert!(t1_event_count >= 4);
+
+    let a_t1 = ui.scene.node_by_id("A").unwrap().clone();
+    let (a_sx, a_sy) = ui.viewport.world_to_screen(a_t1.wx, a_t1.wy);
+    handle_canvas_pointer(&w, &mut ui, "down", a_sx, a_sy);
+    handle_canvas_pointer(&w, &mut ui, "move", a_sx + 45.0, a_sy + 20.0);
+    handle_canvas_pointer(&w, &mut ui, "up", a_sx + 45.0, a_sy + 20.0);
+    assert!(ui.layout_state.is_pinned("A"));
+    assert!(w.get_can_undo_move());
+
+    let c_t1 = ui.scene.node_by_id("C").unwrap().clone();
+    let (c_sx, c_sy) = ui.viewport.world_to_screen(c_t1.wx, c_t1.wy);
+    handle_canvas_pointer(&w, &mut ui, "down", c_sx, c_sy);
+    handle_canvas_pointer(&w, &mut ui, "up", c_sx, c_sy);
+    dispatch_action(&w, &mut ui, &worker, "hide_node");
+    assert!(ui.hidden_nodes.contains("C"));
+
+    dispatch_action(&w, &mut ui, &worker, "zoom_in");
+    ui.viewport.pan_x += 32.0;
+    ui.viewport.pan_y -= 18.0;
+    paint_viewport(&w, &ui);
+
+    let t1_pinned_a = ui.layout_state.pinned_positions["A"];
+    let t1_zoom = ui.viewport.zoom;
+    let t1_pan_x = ui.viewport.pan_x;
+    let t1_pan_y = ui.viewport.pan_y;
+    let t1_tier_stats = w.get_tier_stats().to_string();
+    assert!(t1_tier_stats.contains("任务命中："));
+
+    step(&w, &mut ui, &worker, "canvas_save");
+    assert!(w.get_detail().contains("任务「t1」画布"));
+    // 关键验证：同任务保存画布不得退出任务投影，也不得覆盖视口与固定/隐藏点！
+    assert_eq!(ui.active_task_name, "t1");
+    assert_eq!(
+        ui.active_task_events.as_ref().map(Vec::len),
+        Some(t1_event_count)
+    );
+    assert_eq!(w.get_tier_stats().as_str(), t1_tier_stats.as_str());
+    assert!((ui.viewport.zoom - t1_zoom).abs() < 1e-4);
+    assert!((ui.viewport.pan_x - t1_pan_x).abs() < 1e-3);
+    assert!((ui.viewport.pan_y - t1_pan_y).abs() < 1e-3);
+    assert!(ui.layout_state.is_pinned("A"));
+    assert!(ui.hidden_nodes.contains("C"));
+
+    // 4. 切换到同项目另一无已存画布的任务 t2：必须清空 t1 的固定点、隐藏点与撤销栈，且显示 t2 真实锚点！
+    w.set_task_name("t2".into());
+    step(&w, &mut ui, &worker, "task_run");
+    assert_eq!(ui.active_task_name, "t2");
+    assert_eq!(w.get_task_name().as_str(), "t2");
+    assert_eq!(w.get_anchor_id().as_str(), anchor_t2.as_str());
+    assert_eq!(ui.layout_state.pinned_count(), 0);
+    assert!(!w.get_has_pinned_nodes());
+    assert!(ui.hidden_nodes.is_empty());
+    assert!(!w.get_has_hidden_nodes());
+    assert!(!ui.layout_state.can_undo());
+    assert!(!w.get_can_undo_move());
+    let t2_event_count = ui.active_task_events.as_ref().expect("t2 events").len();
+    assert!(
+        t2_event_count < t1_event_count,
+        "t2 应仅命中从 B 到账起算的子图：{t2_event_count} vs {t1_event_count}"
+    );
+
+    // 5. 切回 t1：必须精准恢复 t1 的已存画布与锚点
+    w.set_task_name("t1".into());
+    step(&w, &mut ui, &worker, "task_run");
+    assert_eq!(ui.active_task_name, "t1");
+    assert_eq!(w.get_anchor_id().as_str(), anchor_t1.as_str());
+    assert!(ui.layout_state.is_pinned("A"));
+    assert!((ui.layout_state.pinned_positions["A"].0 - t1_pinned_a.0).abs() < 0.1);
+    assert!((ui.layout_state.pinned_positions["A"].1 - t1_pinned_a.1).abs() < 0.1);
+    assert!(ui.hidden_nodes.contains("C"));
+    assert!((ui.viewport.zoom - t1_zoom).abs() < 1e-2);
+    assert!((ui.viewport.pan_x - t1_pan_x).abs() < 0.5);
+    assert!((ui.viewport.pan_y - t1_pan_y).abs() < 0.5);
+
+    // 6. 在 t1 视图下点击「全部关系」再拖动固定 B 并点「存画布」：
+    //    必须清空 active_task_name，仅保存项目默认画布，绝不覆盖旧任务 t1！
+    step(&w, &mut ui, &worker, "all");
+    assert!(ui.active_task_name.is_empty());
+    assert!(ui.active_task_events.is_none());
+    assert_eq!(ui.layout_state.pinned_count(), 0);
+    assert!(ui.hidden_nodes.is_empty());
+    assert!(!ui.layout_state.can_undo());
+
+    let b_proj = ui.scene.node_by_id("B").unwrap().clone();
+    let (b_sx, b_sy) = ui.viewport.world_to_screen(b_proj.wx, b_proj.wy);
+    handle_canvas_pointer(&w, &mut ui, "down", b_sx, b_sy);
+    handle_canvas_pointer(&w, &mut ui, "move", b_sx - 30.0, b_sy + 25.0);
+    handle_canvas_pointer(&w, &mut ui, "up", b_sx - 30.0, b_sy + 25.0);
+    let proj_pinned_b = ui.layout_state.pinned_positions["B"];
+    // 此时 task-name 输入框仍是 "t1"，点存画布绝不能写进 t1！
+    assert_eq!(w.get_task_name().as_str(), "t1");
+    step(&w, &mut ui, &worker, "canvas_save");
+    assert!(w.get_detail().contains("项目默认画布"));
+    assert!(ui.active_task_name.is_empty());
+    assert!(ui.active_task_events.is_none());
+    assert!(ui.layout_state.is_pinned("B"));
+
+    // 再次切到 t2（无已存画布）：也不得继承项目默认画布里固定住的 B！
+    w.set_task_name("t2".into());
+    step(&w, &mut ui, &worker, "task_run");
+    assert_eq!(ui.layout_state.pinned_count(), 0);
+    assert!(ui.hidden_nodes.is_empty());
+    assert!(!ui.layout_state.can_undo());
+
+    // 7. 模拟退出后重新解锁加密库：默认恢复项目画布，运行 t1 恢复 t1 画布，运行 t2 保持干净
+    w.set_db_path(db_path.to_string_lossy().as_ref().into());
+    w.set_db_key(key.into());
+    step(&w, &mut ui, &worker, "db_unlock");
+    assert!(ui.active_task_name.is_empty());
+    assert!(ui.layout_state.is_pinned("B"));
+    assert!(!ui.layout_state.is_pinned("A"));
+    assert!((ui.layout_state.pinned_positions["B"].0 - proj_pinned_b.0).abs() < 0.1);
+
+    w.set_task_name("t1".into());
+    step(&w, &mut ui, &worker, "task_run");
+    assert_eq!(w.get_anchor_id().as_str(), anchor_t1.as_str());
+    assert!(ui.layout_state.is_pinned("A"));
+    assert!(!ui.layout_state.is_pinned("B"));
+    assert!(ui.hidden_nodes.contains("C"));
+    assert!((ui.layout_state.pinned_positions["A"].0 - t1_pinned_a.0).abs() < 0.1);
+    assert!((ui.viewport.zoom - t1_zoom).abs() < 1e-2);
+
+    w.set_task_name("t2".into());
+    step(&w, &mut ui, &worker, "task_run");
+    assert_eq!(w.get_anchor_id().as_str(), anchor_t2.as_str());
+    assert_eq!(ui.layout_state.pinned_count(), 0);
+    assert!(ui.hidden_nodes.is_empty());
+    assert!(!ui.layout_state.can_undo());
+
+    // 8. 切项目必须清掉上项目筛选、人员输入、引用、复核理由和任务名等所有残留
+    w.set_filter_query("A".into());
+    w.set_filter_date_from("2025-06-01".into());
+    w.set_filter_date_to("2025-06-30".into());
+    w.set_filter_min_amt("100.00".into());
+    w.set_filter_max_amt("900000.00".into());
+    dispatch_action(&w, &mut ui, &worker, "filter_apply");
+    dispatch_action(&w, &mut ui, &worker, "toggle_blank_card");
+    dispatch_action(&w, &mut ui, &worker, "toggle_fold_principal");
+    dispatch_action(&w, &mut ui, &worker, "toggle_prin_kind");
+    w.set_prin_name("上项目人员".into());
+    w.set_prin_id_num("110101199001019999".into());
+    w.set_prin_extra("工行,A,A".into());
+    w.set_ref_purpose("deadbeef|旧引用".into());
+    w.set_review_reason("旧复核理由".into());
+
+    w.set_project_id("p_clean_2026".into());
+    step(&w, &mut ui, &worker, "project_create");
+    assert!(w.get_filter_query().is_empty());
+    assert!(w.get_filter_date_from().is_empty());
+    assert!(w.get_filter_date_to().is_empty());
+    assert!(w.get_filter_min_amt().is_empty());
+    assert!(w.get_filter_max_amt().is_empty());
+    assert!(!w.get_blank_card_only());
+    assert!(!w.get_fold_by_principal());
+    assert_eq!(ui.filter, GraphFilter::default());
+    assert!(w.get_prin_name().is_empty());
+    assert!(w.get_prin_id_num().is_empty());
+    assert!(w.get_prin_extra().is_empty());
+    assert!(!w.get_prin_is_org());
+    assert!(!ui.prin_is_org);
+    assert!(w.get_ref_purpose().is_empty());
+    assert!(w.get_review_reason().is_empty());
+    assert!(w.get_task_name().is_empty());
+    assert!(w.get_anchor_id().is_empty());
+    assert!(ui.active_task_name.is_empty());
+    assert!(ui.active_task_events.is_none());
+    assert_eq!(ui.layout_state.pinned_count(), 0);
+    assert!(!ui.layout_state.can_undo());
+    assert!(ui.hidden_nodes.is_empty());
+
+    worker.shutdown();
+    let _ = std::fs::remove_file(&db_path);
 }

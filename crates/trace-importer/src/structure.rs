@@ -46,6 +46,25 @@ pub struct MetaItem {
     pub source: String,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct SensitiveValue(String);
+
+impl SensitiveValue {
+    pub fn new(raw: impl Into<String>) -> Self {
+        Self(raw.into())
+    }
+
+    pub fn expose_for_encrypted_store(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SensitiveValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"<REDACTED>\"")
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtractedMeta {
     pub owner_account: Option<MetaItem>,
@@ -56,6 +75,8 @@ pub struct ExtractedMeta {
     pub customer_id: Option<MetaItem>,
     pub bank_name: Option<MetaItem>,
     pub id_type: Option<MetaItem>,
+    /// 原始完整证件号：仅用于写入 SQLCipher 加密库及精确比对，Debug/日志/报告均脱敏不输出。
+    pub id_number_raw: Option<SensitiveValue>,
     pub id_number_masked: Option<MetaItem>,
     pub phone_masked: Option<MetaItem>,
     pub address: Option<MetaItem>,
@@ -414,7 +435,12 @@ fn assign_meta_kv(
         AccountKeyKind::CustomerId => set_if_empty(&mut meta.customer_id, val.to_owned()),
         AccountKeyKind::BankName => set_if_empty(&mut meta.bank_name, val.to_owned()),
         AccountKeyKind::IdType => set_if_empty(&mut meta.id_type, val.to_owned()),
-        AccountKeyKind::IdNumber => set_if_empty(&mut meta.id_number_masked, mask_id_number(val)),
+        AccountKeyKind::IdNumber => {
+            if meta.id_number_raw.is_none() {
+                meta.id_number_raw = Some(SensitiveValue::new(val.to_owned()));
+            }
+            set_if_empty(&mut meta.id_number_masked, mask_id_number(val))
+        }
         AccountKeyKind::Phone => set_if_empty(&mut meta.phone_masked, mask_phone(val)),
         AccountKeyKind::Address => set_if_empty(&mut meta.address, val.to_owned()),
         AccountKeyKind::AccountType => set_if_empty(&mut meta.account_type, val.to_owned()),
@@ -745,6 +771,7 @@ pub fn merge_meta(target: &mut ExtractedMeta, src: &ExtractedMeta) {
     fill!(customer_id);
     fill!(bank_name);
     fill!(id_type);
+    fill!(id_number_raw);
     fill!(id_number_masked);
     fill!(phone_masked);
     fill!(address);

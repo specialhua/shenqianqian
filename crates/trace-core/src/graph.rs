@@ -6,8 +6,18 @@
 //! - 隐藏节点仅改变画布可见视图，绝不改写全项目、筛选或任务输入集合；
 //! - 支持账号/户名/时间/金额组合筛选并保留每笔命中理由，绝不用姓名直接连边。
 
-use crate::{named, yuan, Event, Row};
+use crate::{named, yuan, Event, IdentityContext, Row};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CardFilter {
+    #[default]
+    All,
+    /// 仅筛选「空值卡号 / 无卡账户级流水」（如结息、计息、账户管理费），确保按卡查看时不漏账
+    BlankCardOnly,
+    /// 仅筛选指定卡号的流水
+    Card(String),
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GraphFilter {
@@ -21,6 +31,10 @@ pub struct GraphFilter {
     pub min_amount: Option<i64>,
     /// 最大金额（分，含）
     pub max_amount: Option<i64>,
+    /// P4 卡号筛选（全部 / 仅无卡账户级流水 / 指定卡号）
+    pub card_filter: CardFilter,
+    /// P4 可选视图折叠：按已确认人员/主体折叠多账户（仅改视图，绝不篡改原行）
+    pub fold_by_principal: bool,
 }
 
 /// 严格校验公历日期文本 `YYYY-MM-DD`（含闰年与各月真实天数），绝不接受 2025-02-30 或非补零格式。
@@ -75,6 +89,7 @@ impl GraphFilter {
             && self.date_to.trim().is_empty()
             && self.min_amount.is_none()
             && self.max_amount.is_none()
+            && self.card_filter == CardFilter::All
     }
 
     /// 严格校验筛选条件：真实公历日期、起日 <= 止日、非负金额且最小金额 <= 最大金额。
@@ -185,6 +200,25 @@ impl GraphFilter {
             hit_reasons.sort();
             hit_reasons.dedup();
             reasons.push(format!("关键字「{q}」命中：{}", hit_reasons.join("、")));
+        }
+
+        match &self.card_filter {
+            CardFilter::All => {}
+            CardFilter::BlankCardOnly => {
+                if !ev.refs.iter().any(|r| r.meta.self_card.trim().is_empty()) {
+                    return None;
+                }
+                reasons.push("卡号筛选：仅空值卡号/无卡账户级流水".into());
+            }
+            CardFilter::Card(target_card) => {
+                let tc = target_card.trim();
+                if !tc.is_empty() {
+                    if !ev.refs.iter().any(|r| r.meta.self_card.trim() == tc) {
+                        return None;
+                    }
+                    reasons.push(format!("卡号筛选：指定卡号({tc})"));
+                }
+            }
         }
 
         Some(reasons)
@@ -316,26 +350,55 @@ pub fn compute_set_stats(events: &[Event]) -> SetStats {
     compute_set_stats_deduped(&deduped)
 }
 
-/// 独立执行「项目事件 → 筛选事件 → 可见事件」三层投影，并独立统计「任务命中」集合。
-/// - `project_events`: 全项目全部解析事件；
-/// - `task_events`: 若当前处于任务视图，则为该次任务命中事件集（仅作为筛选基准，且隐藏节点绝不改变任务输入与统计）；
-/// - `filter`: 组合筛选条件（保留每笔匹配理由）；
-/// - `hidden_nodes`: 画布上人工隐藏的账户 ID 集合（仅影响可见层）。
 pub fn project_three_tier(
     project_events: &[Event],
     task_events: Option<&[Event]>,
     filter: &GraphFilter,
     hidden_nodes: &BTreeSet<String>,
 ) -> GraphProjection {
+    project_three_tier_with_identity(
+        project_events,
+        task_events,
+        filter,
+        hidden_nodes,
+        &IdentityContext::default(),
+    )
+}
+
+/// 独立执行「项目事件 → 筛选事件 → 可见事件」三层投影，并独立统计「任务命中」集合。
+/// - 支持 P4 可选「按已确认人员折叠视图」（`filter.fold_by_principal`）：
+///   仅改变画布节点与边端点视图，绝不修改任何原行观察、全项目统计或任务输入！
+pub fn project_three_tier_with_identity(
+    project_events: &[Event],
+    task_events: Option<&[Event]>,
+    filter: &GraphFilter,
+    hidden_nodes: &BTreeSet<String>,
+    id_ctx: &IdentityContext,
+) -> GraphProjection {
     let proj_dedup = dedup_events_by_id(project_events);
     let project_stats = compute_set_stats_deduped(&proj_dedup);
+
+    let map_node = |acct: &str, stamp: &str| -> String {
+        if filter.fold_by_principal {
+            if let Some((_pid, pname)) = id_ctx.principal_for_account_on_date(acct, stamp) {
+                return format!("{pname}[主体]");
+            }
+        }
+        acct.to_owned()
+    };
+
     // 账簿取得状态严格取自项目全量证据（含已核与待核原行），绝不随筛选、任务或隐藏节点变化
-    let project_own_ledger_accounts: BTreeSet<String> = proj_dedup
-        .iter()
-        .flat_map(|e| &e.refs)
-        .filter(|r| named(&r.owner))
-        .map(|r| r.owner.clone())
-        .collect();
+    let mut project_own_ledger_accounts: BTreeSet<String> = BTreeSet::new();
+    for e in &proj_dedup {
+        for r in &e.refs {
+            if named(&r.owner) {
+                project_own_ledger_accounts.insert(r.owner.clone());
+                if filter.fold_by_principal {
+                    project_own_ledger_accounts.insert(map_node(&r.owner, &r.stamp));
+                }
+            }
+        }
+    }
 
     let task_dedup = task_events.map(dedup_events_by_id);
     let task_stats = task_dedup.as_deref().map(compute_set_stats_deduped);
@@ -368,24 +431,43 @@ pub fn project_three_tier(
     for e in &filtered_events {
         let src_named = named(&e.row.src);
         let dst_named = named(&e.row.dst);
-        let owner_hidden = hidden_nodes.contains(&e.row.owner);
-        let src_hidden = src_named && hidden_nodes.contains(&e.row.src);
-        let dst_hidden = dst_named && hidden_nodes.contains(&e.row.dst);
+        let view_src = if src_named {
+            map_node(&e.row.src, &e.row.stamp)
+        } else {
+            e.row.src.clone()
+        };
+        let view_dst = if dst_named {
+            map_node(&e.row.dst, &e.row.stamp)
+        } else {
+            e.row.dst.clone()
+        };
+        let view_owner = if named(&e.row.owner) {
+            map_node(&e.row.owner, &e.row.stamp)
+        } else {
+            e.row.owner.clone()
+        };
+
+        let owner_hidden =
+            hidden_nodes.contains(&e.row.owner) || hidden_nodes.contains(&view_owner);
+        let src_hidden =
+            src_named && (hidden_nodes.contains(&e.row.src) || hidden_nodes.contains(&view_src));
+        let dst_hidden =
+            dst_named && (hidden_nodes.contains(&e.row.dst) || hidden_nodes.contains(&view_dst));
         if src_hidden || dst_hidden || (!src_named && !dst_named && owner_hidden) {
             continue;
         }
         visible_events.push(e.clone());
 
         if src_named && dst_named {
-            let key = (e.row.src.clone(), e.row.dst.clone());
+            let key = (view_src.clone(), view_dst.clone());
             if e.pending {
                 *pending_by_dir.entry(key).or_insert(0) += 1;
             } else {
-                visible_nodes.insert(e.row.src.clone());
-                visible_nodes.insert(e.row.dst.clone());
+                visible_nodes.insert(view_src.clone());
+                visible_nodes.insert(view_dst.clone());
                 let entry = visible_edges.entry(key).or_insert_with(|| DirectedEdge {
-                    src: e.row.src.clone(),
-                    dst: e.row.dst.clone(),
+                    src: view_src,
+                    dst: view_dst,
                     currency: e.row.currency.clone(),
                     events: Vec::new(),
                     pending_count: 0,
@@ -394,8 +476,8 @@ pub fn project_three_tier(
             }
         } else if !e.pending {
             // 缺对手/掩码对手：保留已知本方节点（若未隐藏），但绝不为未知对手创建公共节点！
-            if named(&e.row.owner) && !hidden_nodes.contains(&e.row.owner) {
-                visible_nodes.insert(e.row.owner.clone());
+            if named(&e.row.owner) && !owner_hidden {
+                visible_nodes.insert(view_owner);
             }
             unknown_counterparty_events.push(e.clone());
         }
@@ -880,6 +962,7 @@ mod tests {
             date_to: "2025-06-04".into(),
             min_amount: Some(5_000_000),
             max_amount: Some(70_000_000),
+            ..GraphFilter::default()
         };
         let proj_filt = project_three_tier(&all_events, None, &filt, &BTreeSet::new());
         assert_eq!(proj_filt.project_stats.confirmed_event_count, 6);
@@ -1128,5 +1211,107 @@ mod tests {
             detail.contains("筛选可见合计：流入 0 笔 0.00 元 / 流出 41 笔 41.00 元"),
             "{detail}"
         );
+    }
+
+    /// P4 核心测试 3：无卡号/空卡号账户级流水单独筛选，以及已确认主体可选折叠（不修改原行）。
+    #[test]
+    fn p4_blank_card_filter_and_optional_principal_folding() {
+        let mut r_card = mk_row(
+            "b1:2",
+            "ACC_ABC",
+            "ACC_ABC",
+            "ACC_C",
+            "2025-06-02 10:00:00",
+            10_000,
+            "丙",
+            "消费",
+        );
+        r_card.meta.self_card = "622848_1".into();
+        let r_blank = mk_row(
+            "b1:3",
+            "ACC_ABC",
+            "BANK_INT",
+            "ACC_ABC",
+            "2025-06-03 08:00:00",
+            2_743,
+            "银行结息",
+            "结息",
+        );
+        let r_ccb = mk_row(
+            "b2:2",
+            "ACC_CCB",
+            "ACC_CCB",
+            "ACC_C",
+            "2025-06-04 10:00:00",
+            20_000,
+            "丙",
+            "转账",
+        );
+        let evs = resolve_events(&[r_card, r_blank, r_ccb], &[], MatchConfig::default());
+
+        // 1. 仅筛空卡号账户级流水（结息）
+        let blank_filt = GraphFilter {
+            card_filter: CardFilter::BlankCardOnly,
+            ..GraphFilter::default()
+        };
+        let proj_blank = project_three_tier(&evs, None, &blank_filt, &BTreeSet::new());
+        assert_eq!(proj_blank.filtered_stats.confirmed_event_count, 2); // r_blank + r_ccb both have empty self_card
+        assert!(proj_blank
+            .filtered_events
+            .iter()
+            .any(|e| e.row.id == "b1:3"));
+        assert!(!proj_blank
+            .filtered_events
+            .iter()
+            .any(|e| e.row.id == "b1:2"));
+
+        // 2. 仅筛指定卡号 622848_1
+        let card_filt = GraphFilter {
+            card_filter: CardFilter::Card("622848_1".into()),
+            ..GraphFilter::default()
+        };
+        let proj_card = project_three_tier(&evs, None, &card_filt, &BTreeSet::new());
+        assert_eq!(proj_card.filtered_stats.confirmed_event_count, 1);
+        assert_eq!(proj_card.filtered_events[0].row.id, "b1:2");
+
+        // 3. 可选按已确认人员折叠：ACC_ABC 与 ACC_CCB 同属「张三」，折叠后指向 ACC_C 合并为一条视觉边 300 元 2 笔，原行不变
+        let id_ctx = IdentityContext::from_confirmed(
+            vec![
+                crate::ConfirmedAccountIdentity {
+                    account_id: "a1".into(),
+                    ledger_key: "ACC_ABC".into(),
+                    master_account: Some("ACC_ABC".into()),
+                    principal_id: Some("p_zs".into()),
+                    principal_name: Some("张三".into()),
+                },
+                crate::ConfirmedAccountIdentity {
+                    account_id: "a2".into(),
+                    ledger_key: "ACC_CCB".into(),
+                    master_account: Some("ACC_CCB".into()),
+                    principal_id: Some("p_zs".into()),
+                    principal_name: Some("张三".into()),
+                },
+            ],
+            vec![],
+        );
+        let fold_filt = GraphFilter {
+            fold_by_principal: true,
+            ..GraphFilter::default()
+        };
+        let proj_fold =
+            project_three_tier_with_identity(&evs, None, &fold_filt, &BTreeSet::new(), &id_ctx);
+        assert!(proj_fold.visible_nodes.contains("张三[主体]"));
+        let zs_to_c = &proj_fold.visible_edges[&("张三[主体]".into(), "ACC_C".into())];
+        assert_eq!(zs_to_c.count(), 2);
+        assert_eq!(zs_to_c.amount(), 30_000);
+        // 原行账号未篡改
+        assert_eq!(zs_to_c.events[0].row.src, "ACC_ABC");
+        assert_eq!(zs_to_c.events[1].row.src, "ACC_CCB");
+        // 关闭折叠立即恢复独立账户节点
+        let unfold_filt = GraphFilter::default();
+        let proj_unfold =
+            project_three_tier_with_identity(&evs, None, &unfold_filt, &BTreeSet::new(), &id_ctx);
+        assert!(proj_unfold.visible_nodes.contains("ACC_ABC"));
+        assert!(proj_unfold.visible_nodes.contains("ACC_CCB"));
     }
 }

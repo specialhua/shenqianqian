@@ -8,10 +8,20 @@
 //! - `forward` 按 `src` 建立日期有序索引并用二分定位，消除 O(E^2) 全表扫描；
 //! - `Row` 明确区分原序 (`orig_seq`)、时间 (`stamp`)、账面序 (`ledger_seq`) 与结构化来源/卡号/参考号/扩展字段 (`meta`)。
 
+pub mod diff;
 pub mod graph;
+pub mod identity;
+pub use diff::{
+    compute_run_diff, EdgeDiffEntry, EventEvidenceChange, RunEventSnapshot, RunSnapshot,
+    TaskRunDiff,
+};
 pub use graph::{
     compute_set_stats, format_edge_detail, format_node_detail, format_node_detail_with_rendered,
-    parse_valid_iso_date, project_three_tier, DirectedEdge, GraphFilter, GraphProjection, SetStats,
+    parse_valid_iso_date, project_three_tier, project_three_tier_with_identity, CardFilter,
+    DirectedEdge, GraphFilter, GraphProjection, SetStats,
+};
+pub use identity::{
+    mask_id_number, ConfirmedAccountIdentity, ConfirmedCardBinding, IdentityContext,
 };
 
 use petgraph::graphmap::DiGraphMap;
@@ -325,26 +335,50 @@ pub fn pair_key<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str) {
     }
 }
 
-/// 判定两条观察是否构成合法的双方镜像候选或同方跨批重报候选。
+/// 判定两条观察是否构成合法的双方镜像候选或同方跨批重报候选（默认不启用跨卡身份归一）。
 /// 红线：同一批次/文件内的两笔真实同额付款绝不会被识别为同方重报！
 pub fn classify_pair(a: &Row, b: &Row, cfg: MatchConfig) -> Option<(CandidateKind, i64)> {
+    classify_pair_with_identity(a, b, cfg, &IdentityContext::default())
+}
+
+/// 在已人工确认的身份上下文（`IdentityContext`）下判定双方镜像或同方重报候选：
+/// - 仅在卡-账归属已人工确认且交易日期落于有效期 `[valid_from, valid_to]` 内时跨卡/主账号召回；
+/// - 绝不修改原行 `owner / src / dst / self_card`，绝不自动合并，仍须人工复核；
+/// - 红线：同一批次/文件内的两笔真实同额付款绝不会被识别为同方重报！
+pub fn classify_pair_with_identity(
+    a: &Row,
+    b: &Row,
+    cfg: MatchConfig,
+    id_ctx: &IdentityContext,
+) -> Option<(CandidateKind, i64)> {
     if a.id == b.id
         || a.currency != b.currency
-        || a.src != b.src
-        || a.dst != b.dst
         || a.amount != b.amount
         || !named(&a.src)
         || !named(&a.dst)
+        || !named(&b.src)
+        || !named(&b.dst)
     {
         return None;
     }
+    let src_a = id_ctx.canonical_account_on_date(&a.src, &a.stamp);
+    let dst_a = id_ctx.canonical_account_on_date(&a.dst, &a.stamp);
+    let src_b = id_ctx.canonical_account_on_date(&b.src, &b.stamp);
+    let dst_b = id_ctx.canonical_account_on_date(&b.dst, &b.stamp);
+    if src_a != src_b || dst_a != dst_b {
+        return None;
+    }
+
     let da = parse_day_number(&a.stamp)?;
     let db = parse_day_number(&b.stamp)?;
     let day_gap = (da - db).abs();
 
-    if a.owner != b.owner {
+    let owner_a = id_ctx.canonical_account_on_date(&a.owner, &a.stamp);
+    let owner_b = id_ctx.canonical_account_on_date(&b.owner, &b.stamp);
+
+    if owner_a != owner_b {
         let opposite_sides =
-            (a.owner == a.src && b.owner == b.dst) || (a.owner == a.dst && b.owner == b.src);
+            (owner_a == src_a && owner_b == dst_b) || (owner_a == dst_a && owner_b == src_b);
         if opposite_sides && day_gap <= cfg.mirror_max_day_gap {
             return Some((CandidateKind::TwoSidedMirror, day_gap));
         }
@@ -374,13 +408,15 @@ pub fn mirrors(a: &Row, b: &Row) -> bool {
 
 #[derive(Clone, Debug)]
 pub struct Event {
+    /// 持久化稳定事件 ID（P4：跨补录、重跑与重启保持同一笔交易身份；纯内存态回退到 `event_id()`）。
+    pub stable_id: String,
     pub row: Row,
     pub refs: Vec<Row>,
     pub pending: bool,
 }
 
 impl Event {
-    /// 稳定事件标识：按事件包含的全部观察 ID 升序拼接，供三层投影按事件 ID 去重计一次。
+    /// 基于观察 ID 集合的确定性标识，供三层投影按事件去重计一次。
     pub fn event_id(&self) -> String {
         let mut ids: Vec<&str> = self.refs.iter().map(|r| r.id.as_str()).collect();
         ids.sort_unstable();
@@ -391,16 +427,28 @@ impl Event {
             ids.join("|")
         }
     }
+
+    /// 跨版本/跨补录稳定事件 ID（优先返回持久化 `stable_id`，为空时回退 `event_id()`）。
+    pub fn stable_event_id(&self) -> String {
+        if !self.stable_id.trim().is_empty() {
+            self.stable_id.clone()
+        } else {
+            self.event_id()
+        }
+    }
 }
 
 fn canonical_candidate_order<'a>(
     x: &'a Row,
     y: &'a Row,
     kind: CandidateKind,
+    id_ctx: &IdentityContext,
 ) -> (&'a Row, &'a Row) {
     match kind {
         CandidateKind::TwoSidedMirror => {
-            if x.owner == x.src {
+            if id_ctx.canonical_account_on_date(&x.owner, &x.stamp)
+                == id_ctx.canonical_account_on_date(&x.src, &x.stamp)
+            {
                 (x, y)
             } else {
                 (y, x)
@@ -457,10 +505,22 @@ struct EventGroup<'a> {
 }
 
 impl<'a> EventGroup<'a> {
-    fn from_rows(mut rows: Vec<&'a Row>) -> Self {
+    fn from_rows(mut rows: Vec<&'a Row>, id_ctx: &IdentityContext) -> Self {
         rows.sort_by(|x, y| {
-            let side_x = if x.owner == x.src { 0u8 } else { 1u8 };
-            let side_y = if y.owner == y.src { 0u8 } else { 1u8 };
+            let side_x = if id_ctx.canonical_account_on_date(&x.owner, &x.stamp)
+                == id_ctx.canonical_account_on_date(&x.src, &x.stamp)
+            {
+                0u8
+            } else {
+                1u8
+            };
+            let side_y = if id_ctx.canonical_account_on_date(&y.owner, &y.stamp)
+                == id_ctx.canonical_account_on_date(&y.src, &y.stamp)
+            {
+                0u8
+            } else {
+                1u8
+            };
             (side_x, &x.stamp, &x.id).cmp(&(side_y, &y.stamp, &y.id))
         });
         let mut payer_rows = Vec::new();
@@ -468,9 +528,12 @@ impl<'a> EventGroup<'a> {
         let mut min_day: Option<i64> = None;
         let mut max_day: Option<i64> = None;
         for &r in &rows {
-            if r.owner == r.src {
+            let c_owner = id_ctx.canonical_account_on_date(&r.owner, &r.stamp);
+            let c_src = id_ctx.canonical_account_on_date(&r.src, &r.stamp);
+            let c_dst = id_ctx.canonical_account_on_date(&r.dst, &r.stamp);
+            if c_owner == c_src {
                 payer_rows.push(r);
-            } else if r.owner == r.dst {
+            } else if c_owner == c_dst {
                 payee_rows.push(r);
             }
             if let Some(d) = parse_day_number(&r.stamp) {
@@ -497,9 +560,9 @@ impl<'a> EventGroup<'a> {
 }
 
 /// 检验两组观察是否满足“同方重报 / 双方镜像”分层合并条件：
-/// 1. 绝不允许合并包含相同 `(owner, batch_id)` 的两组（保护同批真实双笔付款不被压缩）；
+/// 1. 绝不允许合并包含相同 `(canonical_owner, batch_id)` 的两组（保护同批真实双笔付款不被压缩）；
 /// 2. 绝不允许合并存在 `Distinct` 决定的任意两端；
-/// 3. 组间所有跨组行对必须均满足 `classify_pair`（同侧满足 `same_side_max_day_gap`，异侧满足 `mirror_max_day_gap`）；
+/// 3. 组间所有跨组行对必须均满足 `classify_pair_with_identity`；
 /// 4. 分层：若两组存在同侧重叠（双方均有付方行或均有收方行），则归为 `SameSideDuplicate` 层；
 ///    否则（一组仅付方、一组仅收方）归为 `TwoSidedMirror` 层。
 fn classify_group_merge<'a>(
@@ -507,17 +570,19 @@ fn classify_group_merge<'a>(
     g2: &EventGroup<'a>,
     distinct_pairs: &BTreeSet<(&str, &str)>,
     cfg: MatchConfig,
+    id_ctx: &IdentityContext,
 ) -> Option<(&'a Row, &'a Row, CandidateKind, i64)> {
-    // 1. 任一跨组行对必须满足 classify_pair，且不能存在 Distinct 互斥，也不能有同 (owner, batch_id) 冲突
     for &u in &g1.all_rows {
+        let cu = id_ctx.canonical_account_on_date(&u.owner, &u.stamp);
         for &v in &g2.all_rows {
             if distinct_pairs.contains(&pair_key(&u.id, &v.id)) {
                 return None;
             }
-            if u.owner == v.owner && u.batch_id() == v.batch_id() {
+            let cv = id_ctx.canonical_account_on_date(&v.owner, &v.stamp);
+            if cu == cv && u.batch_id() == v.batch_id() {
                 return None;
             }
-            classify_pair(u, v, cfg)?;
+            classify_pair_with_identity(u, v, cfg, id_ctx)?;
         }
     }
 
@@ -525,24 +590,22 @@ fn classify_group_merge<'a>(
     let both_payee = !g1.payee_rows.is_empty() && !g2.payee_rows.is_empty();
 
     if both_payer || both_payee {
-        // Layer 1：同方跨批重报（若一侧已镜像，补入的同侧跨批重报通过同侧代表行确认）
         let (x, y) = if both_payer {
             (g1.payer_rows[0], g2.payer_rows[0])
         } else {
             (g1.payee_rows[0], g2.payee_rows[0])
         };
-        let (_, gap) = classify_pair(x, y, cfg)?;
-        let (first, second) = canonical_candidate_order(x, y, CandidateKind::SameSideDuplicate);
+        let (_, gap) = classify_pair_with_identity(x, y, cfg, id_ctx)?;
+        let (first, second) =
+            canonical_candidate_order(x, y, CandidateKind::SameSideDuplicate, id_ctx);
         Some((first, second, CandidateKind::SameSideDuplicate, gap))
     } else if !g1.payer_rows.is_empty() && !g2.payee_rows.is_empty() {
-        // Layer 2：双方镜像（g1 为付方簇，g2 为收方簇）
         let (x, y) = (g1.payer_rows[0], g2.payee_rows[0]);
-        let (_, gap) = classify_pair(x, y, cfg)?;
+        let (_, gap) = classify_pair_with_identity(x, y, cfg, id_ctx)?;
         Some((x, y, CandidateKind::TwoSidedMirror, gap))
     } else if !g2.payer_rows.is_empty() && !g1.payee_rows.is_empty() {
-        // Layer 2：双方镜像（g2 为付方簇，g1 为收方簇）
         let (x, y) = (g2.payer_rows[0], g1.payee_rows[0]);
-        let (_, gap) = classify_pair(x, y, cfg)?;
+        let (_, gap) = classify_pair_with_identity(x, y, cfg, id_ctx)?;
         Some((x, y, CandidateKind::TwoSidedMirror, gap))
     } else {
         None
@@ -553,6 +616,7 @@ fn build_groups<'a>(
     rows: &'a [Row],
     decisions: &'a [Decision],
     cfg: MatchConfig,
+    id_ctx: &IdentityContext,
 ) -> (Vec<EventGroup<'a>>, BTreeSet<(&'a str, &'a str)>) {
     let idx_by_id: BTreeMap<&str, usize> = rows
         .iter()
@@ -567,7 +631,6 @@ fn build_groups<'a>(
     }
 
     let mut uf = UnionFind::new(rows.len());
-    // 维护每个连通分量的当前成员，以便在逐条应用 Confirmed 决定时严格校验跨组一致性
     let mut members: Vec<Vec<usize>> = (0..rows.len()).map(|i| vec![i]).collect();
 
     for d in decisions {
@@ -583,14 +646,15 @@ fn build_groups<'a>(
         if ra == rb {
             continue;
         }
-        // 校验两个分量合并不会违反 (owner, batch_id) 互斥、Distinct 互斥或时间窗规则
         let ok = members[ra].iter().all(|&u| {
+            let ru = &rows[u];
+            let cu = id_ctx.canonical_account_on_date(&ru.owner, &ru.stamp);
             members[rb].iter().all(|&v| {
-                let ru = &rows[u];
                 let rv = &rows[v];
+                let cv = id_ctx.canonical_account_on_date(&rv.owner, &rv.stamp);
                 !distinct_pairs.contains(&pair_key(&ru.id, &rv.id))
-                    && !(ru.owner == rv.owner && ru.batch_id() == rv.batch_id())
-                    && classify_pair(ru, rv, cfg).is_some()
+                    && !(cu == cv && ru.batch_id() == rv.batch_id())
+                    && classify_pair_with_identity(ru, rv, cfg, id_ctx).is_some()
             })
         });
         if ok {
@@ -606,18 +670,31 @@ fn build_groups<'a>(
     for (i, r) in rows.iter().enumerate() {
         grouped.entry(uf.find(i)).or_default().push(r);
     }
-    let groups: Vec<EventGroup<'a>> = grouped.into_values().map(EventGroup::from_rows).collect();
+    let groups: Vec<EventGroup<'a>> = grouped
+        .into_values()
+        .map(|rs| EventGroup::from_rows(rs, id_ctx))
+        .collect();
     (groups, distinct_pairs)
 }
 
 /// 校验在当前已确认状态上，是否允许新增一条 `Confirmed` 决定将 `a` 与 `b` 合并为同一事件。
-/// 返回合并所属层级 (`TwoSidedMirror` 或 `SameSideDuplicate`) 或明确拒绝原因。
 pub fn validate_confirm_decision(
     rows: &[Row],
     decisions: &[Decision],
     a: &str,
     b: &str,
     cfg: MatchConfig,
+) -> Result<CandidateKind, String> {
+    validate_confirm_decision_with_identity(rows, decisions, a, b, cfg, &IdentityContext::default())
+}
+
+pub fn validate_confirm_decision_with_identity(
+    rows: &[Row],
+    decisions: &[Decision],
+    a: &str,
+    b: &str,
+    cfg: MatchConfig,
+    id_ctx: &IdentityContext,
 ) -> Result<CandidateKind, String> {
     let ra = rows
         .iter()
@@ -627,18 +704,16 @@ pub fn validate_confirm_decision(
         .iter()
         .find(|r| r.id == b)
         .ok_or_else(|| "观察不存在".to_owned())?;
-    if classify_pair(ra, rb, cfg).is_none() {
+    if classify_pair_with_identity(ra, rb, cfg, id_ctx).is_none() {
         return Err("不符合镜像或同方重报候选条件".into());
     }
-    // 若原先对 (a, b) 标为不同笔，现在直接改判确认，则校验时仅排除旧的 Distinct 决定；
-    // 若原先已确认同一对，则保留以阻止重复确认。
     let target_key = pair_key(a, b);
     let filtered: Vec<Decision> = decisions
         .iter()
         .filter(|d| !(pair_key(&d.a, &d.b) == target_key && d.kind == ReviewKind::Distinct))
         .cloned()
         .collect();
-    let (groups, distinct_pairs) = build_groups(rows, &filtered, cfg);
+    let (groups, distinct_pairs) = build_groups(rows, &filtered, cfg, id_ctx);
     let ga_idx = groups
         .iter()
         .position(|g| g.all_rows.iter().any(|r| r.id == a))
@@ -652,10 +727,11 @@ pub fn validate_confirm_decision(
     }
     let ga = &groups[ga_idx];
     let gb = &groups[gb_idx];
-    // 先给出更具体的冲突原因，便于审计人员定位
     for &u in &ga.all_rows {
+        let cu = id_ctx.canonical_account_on_date(&u.owner, &u.stamp);
         for &v in &gb.all_rows {
-            if u.owner == v.owner && u.batch_id() == v.batch_id() {
+            let cv = id_ctx.canonical_account_on_date(&v.owner, &v.stamp);
+            if cu == cv && u.batch_id() == v.batch_id() {
                 return Err("合并将导致同批次同方两笔真实交易被压成一笔，已按审计红线拒绝".into());
             }
             if distinct_pairs.contains(&pair_key(&u.id, &v.id)) {
@@ -663,31 +739,36 @@ pub fn validate_confirm_decision(
             }
         }
     }
-    let (_, _, kind, _) = classify_group_merge(ga, gb, &distinct_pairs, cfg)
+    let (_, _, kind, _) = classify_group_merge(ga, gb, &distinct_pairs, cfg, id_ctx)
         .ok_or_else(|| "所在事件组跨组日期/金额/币种不满足合并条件".to_owned())?;
     Ok(kind)
 }
 
-/// 按 `(币种, 付款方, 收款方, 金额)` 分桶并对事件组按日期排序滑窗扫描，
-/// 实现同方重报（Layer 1）与双方镜像（Layer 2）分层候选输出；
-/// 即使某事件已完成 `A + B` 双方镜像确认，同方跨批重报 `A2` 仍继续作为待核候选暴露，严禁遗漏或以文件顺序抢占。
 pub fn find_candidates(rows: &[Row], decisions: &[Decision], cfg: MatchConfig) -> Vec<Candidate> {
-    let (groups, distinct_pairs) = build_groups(rows, decisions, cfg);
+    find_candidates_with_identity(rows, decisions, cfg, &IdentityContext::default())
+}
+
+/// 按 `(币种, 规范付款方, 规范收款方, 金额)` 分桶并对事件组按日期排序滑窗扫描，
+/// 支持已确认卡-账归属的跨卡/主账号候选召回，绝不自动合并或按文件顺序抢占。
+pub fn find_candidates_with_identity(
+    rows: &[Row],
+    decisions: &[Decision],
+    cfg: MatchConfig,
+    id_ctx: &IdentityContext,
+) -> Vec<Candidate> {
+    let (groups, distinct_pairs) = build_groups(rows, decisions, cfg, id_ctx);
     let max_gap = cfg.mirror_max_day_gap.max(cfg.same_side_max_day_gap).max(0);
 
-    let mut buckets: BTreeMap<(&str, &str, &str, i64), Vec<usize>> = BTreeMap::new();
+    let mut buckets: BTreeMap<(String, String, String, i64), Vec<usize>> = BTreeMap::new();
     for (g_idx, g) in groups.iter().enumerate() {
         let rep = g.rep();
         if !named(&rep.src) || !named(&rep.dst) || g.min_day.is_none() || g.max_day.is_none() {
             continue;
         }
+        let canon_src = id_ctx.canonical_account_on_date(&rep.src, &rep.stamp);
+        let canon_dst = id_ctx.canonical_account_on_date(&rep.dst, &rep.stamp);
         buckets
-            .entry((
-                rep.currency.as_str(),
-                rep.src.as_str(),
-                rep.dst.as_str(),
-                rep.amount,
-            ))
+            .entry((rep.currency.clone(), canon_src, canon_dst, rep.amount))
             .or_default()
             .push(g_idx);
     }
@@ -697,7 +778,6 @@ pub fn find_candidates(rows: &[Row], decisions: &[Decision], cfg: MatchConfig) -
         if g_indices.len() < 2 {
             continue;
         }
-        // 按组内最早日期排序，支持 O(N * window) 滑窗提前终止，消除桶内 O(N^2) 全扫描
         g_indices.sort_by(|&a, &b| {
             let ga = &groups[a];
             let gb = &groups[b];
@@ -710,12 +790,11 @@ pub fn find_candidates(rows: &[Row], decisions: &[Decision], cfg: MatchConfig) -
             for &idx_j in &g_indices[(i + 1)..] {
                 let gj = &groups[idx_j];
                 let gj_min_day = gj.min_day.unwrap();
-                // 由于已按 min_day 升序排列，超出最大日期窗口即可直接 break
                 if gj_min_day > gi_max_day + max_gap {
                     break;
                 }
                 if let Some((first, second, kind, day_gap)) =
-                    classify_group_merge(gi, gj, &distinct_pairs, cfg)
+                    classify_group_merge(gi, gj, &distinct_pairs, cfg, id_ctx)
                 {
                     out.push(Candidate {
                         a: first.id.clone(),
@@ -733,13 +812,18 @@ pub fn find_candidates(rows: &[Row], decisions: &[Decision], cfg: MatchConfig) -
 }
 
 pub fn resolve_events(rows: &[Row], decisions: &[Decision], cfg: MatchConfig) -> Vec<Event> {
-    let (groups, _) = build_groups(rows, decisions, cfg);
-    let active_candidates = find_candidates(rows, decisions, cfg);
+    resolve_events_with_identity(rows, decisions, cfg, &IdentityContext::default())
+}
 
-    // 建立行 ID -> 所属事件组索引的映射，按分层规则精确判定哪些组应待核：
-    // - 当一组已完成双方镜像确认（含付方与收方双边证据）而另一组为单侧额外跨批重报候选时，
-    //   已确认的双方镜像事件保持确定边（100 元 1 笔），仅令额外的单侧重报组待核（绝不整条边消失或计成 200）；
-    // - 其余情况（未确认双方镜像、先确认同方重报但尚未确认镜像、或双侧未决重报）双方均保守待核。
+pub fn resolve_events_with_identity(
+    rows: &[Row],
+    decisions: &[Decision],
+    cfg: MatchConfig,
+    id_ctx: &IdentityContext,
+) -> Vec<Event> {
+    let (groups, _) = build_groups(rows, decisions, cfg, id_ctx);
+    let active_candidates = find_candidates_with_identity(rows, decisions, cfg, id_ctx);
+
     let mut group_of_row: BTreeMap<&str, usize> = BTreeMap::new();
     for (g_idx, g) in groups.iter().enumerate() {
         for r in &g.all_rows {
@@ -779,7 +863,14 @@ pub fn resolve_events(rows: &[Row], decisions: &[Decision], cfg: MatchConfig) ->
         let pending = pending_groups.contains(&g_idx);
         let refs: Vec<Row> = g.all_rows.into_iter().cloned().collect();
         let row = refs[0].clone();
-        out.push(Event { row, refs, pending });
+        let mut ev = Event {
+            stable_id: String::new(),
+            row,
+            refs,
+            pending,
+        };
+        ev.stable_id = ev.event_id();
+        out.push(ev);
     }
     out.sort_by(|a, b| (&a.row.stamp, &a.row.id).cmp(&(&b.row.stamp, &b.row.id)));
     out
@@ -834,22 +925,34 @@ fn strictly_after(later: &str, earlier: &str) -> bool {
 // Query relation candidates only. Never add path amounts to claim attribution.
 // 按付款方 `src` 建立日期升序索引 + 二分定位，避免每跳 O(E) 全量扫描。
 pub fn forward(es: &[Event], anchor: &str, hops: usize) -> Result<Vec<Event>, String> {
+    forward_with_identity(es, anchor, hops, &IdentityContext::default())
+}
+
+pub fn forward_with_identity(
+    es: &[Event],
+    anchor: &str,
+    hops: usize,
+    id_ctx: &IdentityContext,
+) -> Result<Vec<Event>, String> {
     let start_idx = es
         .iter()
         .position(|e| e.refs.iter().any(|r| r.id == anchor))
         .ok_or("锚点已失效")?;
 
-    // 预建非待核付方支出索引：src -> Vec<(day_prefix, stamp, event_idx)>（按日期升序）
-    let mut outgoing_by_src: BTreeMap<&str, Vec<(&str, &str, usize)>> = BTreeMap::new();
+    // 预建非待核付方支出索引：canonical_src -> Vec<(day_prefix, stamp, event_idx)>（按日期升序）
+    let mut outgoing_by_src: BTreeMap<String, Vec<(&str, &str, usize)>> = BTreeMap::new();
     for (j, ev) in es.iter().enumerate() {
         if ev.pending {
             continue;
         }
-        // 多证据事件中寻找付方观察（若存在付方记录，取其最早付方时间）
-        if let Some(out_row) = ev.refs.iter().find(|r| r.owner == r.src) {
+        if let Some(out_row) = ev.refs.iter().find(|r| {
+            id_ctx.canonical_account_on_date(&r.owner, &r.stamp)
+                == id_ctx.canonical_account_on_date(&r.src, &r.stamp)
+        }) {
             if let Some(day) = out_row.stamp.get(..10) {
+                let c_src = id_ctx.canonical_account_on_date(&out_row.src, &out_row.stamp);
                 outgoing_by_src
-                    .entry(out_row.src.as_str())
+                    .entry(c_src)
                     .or_default()
                     .push((day, out_row.stamp.as_str(), j));
             }
@@ -869,15 +972,21 @@ pub fn forward(es: &[Event], anchor: &str, hops: usize) -> Result<Vec<Event>, St
         if e.pending || !named(&e.row.dst) {
             continue;
         }
-        // 支持多证据事件：收集该事件在收款方账簿上的全部入账观察
-        let incoming_rows: Vec<&Row> = e.refs.iter().filter(|r| r.owner == r.dst).collect();
+        let incoming_rows: Vec<&Row> = e
+            .refs
+            .iter()
+            .filter(|r| {
+                id_ctx.canonical_account_on_date(&r.owner, &r.stamp)
+                    == id_ctx.canonical_account_on_date(&r.dst, &r.stamp)
+            })
+            .collect();
         if incoming_rows.is_empty() {
             continue;
         }
-        let Some(cands) = outgoing_by_src.get(e.row.dst.as_str()) else {
+        let c_dst = id_ctx.canonical_account_on_date(&e.row.dst, &e.row.stamp);
+        let Some(cands) = outgoing_by_src.get(&c_dst) else {
             continue;
         };
-        // 取收款方入账观察中最早日期作为二分起点
         let Some(min_inc_day) = incoming_rows.iter().filter_map(|r| r.stamp.get(..10)).min() else {
             continue;
         };
@@ -1378,6 +1487,7 @@ mod tests {
         let mut events = Vec::with_capacity(6_000);
         let anchor_row = mk_row("b0:1", "A", "F", "A", "CNY", "2025-06-10 10:00:00", 100_000);
         events.push(Event {
+            stable_id: "b0:1".into(),
             row: anchor_row.clone(),
             refs: vec![anchor_row],
             pending: false,
@@ -1385,6 +1495,7 @@ mod tests {
         let hop1_p = mk_row("b1:1", "A", "A", "B", "CNY", "2025-06-11 10:00:00", 80_000);
         let hop1_r = mk_row("b2:1", "B", "A", "B", "CNY", "2025-06-11 10:00:00", 80_000);
         events.push(Event {
+            stable_id: "b1:1|b2:1".into(),
             row: hop1_p.clone(),
             refs: vec![hop1_p, hop1_r],
             pending: false,
@@ -1392,12 +1503,14 @@ mod tests {
         let hop2_p = mk_row("b2:2", "B", "B", "C", "CNY", "2025-06-12 10:00:00", 70_000);
         let hop2_r = mk_row("b3:1", "C", "B", "C", "CNY", "2025-06-12 10:00:00", 70_000);
         events.push(Event {
+            stable_id: "b2:2|b3:1".into(),
             row: hop2_p.clone(),
             refs: vec![hop2_p, hop2_r],
             pending: false,
         });
         let hop3_p = mk_row("b3:2", "C", "C", "D", "CNY", "2025-06-13 10:00:00", 60_000);
         events.push(Event {
+            stable_id: "b3:2".into(),
             row: hop3_p.clone(),
             refs: vec![hop3_p],
             pending: false,
@@ -1411,6 +1524,7 @@ mod tests {
             };
             let r = mk_row(&format!("noise:{i}"), src, src, dst, "CNY", stamp, 500);
             events.push(Event {
+                stable_id: r.id.clone(),
                 row: r.clone(),
                 refs: vec![r],
                 pending: false,
@@ -1424,5 +1538,193 @@ mod tests {
             elapsed_fwd.as_secs() < 5,
             "索引 forward 追踪耗时过长：{elapsed_fwd:?}"
         );
+    }
+
+    /// P4 核心测试 1：已确认且在有效期内的卡-账关系才能召回跨卡/主账号镜像候选，超期或未确认绝不召回，且不修改原行。
+    #[test]
+    fn p4_confirmed_card_validity_recalls_cross_card_mirror_and_respects_expiry() {
+        // A 付给 B 的卡号 622848_B，B 流水以主账号 ACC_B 入账
+        let a_valid = mk_row(
+            "bA:2",
+            "ACC_A",
+            "ACC_A",
+            "622848_B",
+            "CNY",
+            "2025-06-02 10:00:00",
+            50_000,
+        );
+        let b_valid = mk_row(
+            "bB:2",
+            "ACC_B",
+            "ACC_A",
+            "ACC_B",
+            "CNY",
+            "2025-06-02 10:00:00",
+            50_000,
+        );
+        // 超出卡有效期（卡有效期至 2025-06-30，本笔在 2025-07-05）
+        let a_expired = mk_row(
+            "bA:3",
+            "ACC_A",
+            "ACC_A",
+            "622848_B",
+            "CNY",
+            "2025-07-05 10:00:00",
+            60_000,
+        );
+        let b_expired = mk_row(
+            "bB:3",
+            "ACC_B",
+            "ACC_A",
+            "ACC_B",
+            "CNY",
+            "2025-07-05 10:00:00",
+            60_000,
+        );
+        let rows = vec![
+            a_valid.clone(),
+            b_valid.clone(),
+            a_expired.clone(),
+            b_expired.clone(),
+        ];
+        let cfg = MatchConfig::default();
+
+        // 1. 未确认卡-账关系时：零召回
+        assert!(find_candidates(&rows, &[], cfg).is_empty());
+
+        // 2. 人工确认 622848_B 属于 ACC_B，有效期 2025-01-01 ~ 2025-06-30
+        let id_ctx = IdentityContext::from_confirmed(
+            vec![ConfirmedAccountIdentity {
+                account_id: "acct_b".into(),
+                ledger_key: "ACC_B".into(),
+                master_account: Some("ACC_B".into()),
+                principal_id: Some("p_b".into()),
+                principal_name: Some("李四".into()),
+            }],
+            vec![ConfirmedCardBinding {
+                account_id: "acct_b".into(),
+                card_no: "622848_B".into(),
+                valid_from: "2025-01-01".into(),
+                valid_to: "2025-06-30".into(),
+            }],
+        );
+        let cands = find_candidates_with_identity(&rows, &[], cfg, &id_ctx);
+        // 仅召回有效期内的一对，越期一对绝不召回，且绝不自动合并（仍须人工确认）
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].a, "bA:2");
+        assert_eq!(cands[0].b, "bB:2");
+        assert_eq!(cands[0].kind, CandidateKind::TwoSidedMirror);
+        // 原行 dst / owner 丝毫未变
+        assert_eq!(rows[0].dst, "622848_B");
+        assert_eq!(rows[1].owner, "ACC_B");
+    }
+
+    /// P4 核心测试 2：任务运行真实差异计算（补 B 确认后新增 B->C 65万、两处证据增加、A->B 2笔 70万不变）。
+    #[test]
+    fn p4_compute_run_diff_exact_ab_70w_unchanged_two_evidence_and_bc_65w_added() {
+        let snap1 = RunSnapshot {
+            run_id: 1,
+            revision: 1,
+            rule_version: "v1.2-p4".into(),
+            scope_batches: vec!["hashA".into()],
+            known_accounts: vec!["A".into()],
+            missing_counterparties: vec!["B".into(), "C".into()],
+            events: vec![
+                RunEventSnapshot {
+                    stable_event_id: "evt_fa".into(),
+                    src: "F".into(),
+                    dst: "A".into(),
+                    currency: "CNY".into(),
+                    amount: 100_000_000,
+                    stamp: "2025-06-01 10:00:00".into(),
+                    pending: false,
+                    obs_ids: vec!["hashA:2".into()],
+                },
+                RunEventSnapshot {
+                    stable_event_id: "evt_ab1".into(),
+                    src: "A".into(),
+                    dst: "B".into(),
+                    currency: "CNY".into(),
+                    amount: 60_000_000,
+                    stamp: "2025-06-02 10:00:00".into(),
+                    pending: false,
+                    obs_ids: vec!["hashA:3".into()],
+                },
+                RunEventSnapshot {
+                    stable_event_id: "evt_ac".into(),
+                    src: "A".into(),
+                    dst: "C".into(),
+                    currency: "CNY".into(),
+                    amount: 30_000_000,
+                    stamp: "2025-06-03 10:00:00".into(),
+                    pending: false,
+                    obs_ids: vec!["hashA:4".into()],
+                },
+                RunEventSnapshot {
+                    stable_event_id: "evt_ab2".into(),
+                    src: "A".into(),
+                    dst: "B".into(),
+                    currency: "CNY".into(),
+                    amount: 10_000_000,
+                    stamp: "2025-06-04 10:00:00".into(),
+                    pending: false,
+                    obs_ids: vec!["hashA:5".into()],
+                },
+            ],
+        };
+        let snap2 = RunSnapshot {
+            run_id: 2,
+            revision: 4,
+            rule_version: "v1.2-p4".into(),
+            scope_batches: vec!["hashA".into(), "hashB".into()],
+            known_accounts: vec!["A".into(), "B".into()],
+            missing_counterparties: vec!["C".into()],
+            events: vec![
+                snap1.events[0].clone(),
+                RunEventSnapshot {
+                    obs_ids: vec!["hashA:3".into(), "hashB:2".into()],
+                    ..snap1.events[1].clone()
+                },
+                snap1.events[2].clone(),
+                RunEventSnapshot {
+                    obs_ids: vec!["hashA:5".into(), "hashB:3".into()],
+                    ..snap1.events[3].clone()
+                },
+                RunEventSnapshot {
+                    stable_event_id: "evt_bc".into(),
+                    src: "B".into(),
+                    dst: "C".into(),
+                    currency: "CNY".into(),
+                    amount: 65_000_000,
+                    stamp: "2025-06-05 10:00:00".into(),
+                    pending: false,
+                    obs_ids: vec!["hashB:4".into()],
+                },
+            ],
+        };
+
+        let diff = compute_run_diff(Some(&snap1), &snap2);
+        assert_eq!(diff.added_edges.len(), 1);
+        assert_eq!(diff.added_edges[0].src, "B");
+        assert_eq!(diff.added_edges[0].dst, "C");
+        assert_eq!(diff.added_edges[0].curr_amount, 65_000_000);
+        assert_eq!(diff.evidence_increased.len(), 2);
+        let ab = diff
+            .unchanged_amount_edges
+            .iter()
+            .find(|e| e.src == "A" && e.dst == "B")
+            .expect("A->B unchanged");
+        assert_eq!(ab.prev_count, 2);
+        assert_eq!(ab.curr_count, 2);
+        assert_eq!(ab.prev_amount, 70_000_000);
+        assert_eq!(ab.curr_amount, 70_000_000);
+        assert_eq!(ab.prev_evidence, 2);
+        assert_eq!(ab.curr_evidence, 4);
+        assert_eq!(diff.filled_counterparties, vec!["B".to_owned()]);
+        assert_eq!(diff.remaining_missing_counterparties, vec!["C".to_owned()]);
+        let txt = diff.format_report();
+        assert!(txt.contains("新增 B → C  650000.00 元"), "{txt}");
+        assert!(txt.contains("证据增加（2 处）"), "{txt}");
+        assert!(txt.contains("A → B  2 笔 700000.00 元不变"), "{txt}");
     }
 }

@@ -1,16 +1,39 @@
 pub mod import;
+pub mod p4_ops;
+pub mod p4_types;
+pub mod schema;
+
 use import::{Batch, QuarantinedRow};
-use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
-use std::collections::{BTreeMap, BTreeSet};
+use p4_ops::{
+    attach_stable_event_ids, bump_project_revision, clear_project_cache, ensure_project_exists,
+    invalidate_runs_for_batch_in_project, mark_project_tasks_needs_refresh,
+    prune_derived_canvas_and_task_state_in_project,
+};
+pub use p4_types::{
+    AccountCardRecord, AccountRecord, BatchImpactPreview, IdentityMatchHint, ImportIdentityCheck,
+    ImportIdentityMergeSpec, LocalBatchCatalogEntry, PrincipalAggregate, PrincipalRecord,
+    ProjectBatchRef, ProjectRecord, TaskCanvasState, TaskImpactReport, TaskRecord, TaskRunRecord,
+    TaskRunResult,
+};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
+use schema::{
+    create_v3_schema, decode_string_list_json, encode_string_list_json, gen_uid,
+    infer_time_precision, migrate_to_v3, now_utc_string,
+};
+pub use schema::{DEFAULT_PROJECT_ID, DEFAULT_PROJECT_NAME, DEFAULT_RULE_VERSION, SCHEMA_VERSION};
+use std::collections::BTreeSet;
 use std::path::Path;
 use trace_core::{
-    classify_pair, decode_string_map_json, encode_string_map_json, find_candidates, forward,
-    pair_key, project, resolve_events, total, validate_confirm_decision, yuan, Candidate,
-    CandidateKind, Decision, Event, MatchConfig, ReviewKind, Row, RowMeta,
+    classify_pair_with_identity, decode_string_map_json, encode_string_map_json,
+    find_candidates_with_identity, pair_key, project, resolve_events_with_identity, total,
+    validate_confirm_decision_with_identity, yuan, Candidate, CandidateKind, CardFilter,
+    ConfirmedAccountIdentity, ConfirmedCardBinding, Decision, Event, IdentityContext, MatchConfig,
+    ReviewKind, Row, RowMeta,
 };
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
-pub const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BatchRecord {
@@ -25,18 +48,14 @@ pub struct BatchRecord {
     pub meta: String,
     pub owner: String,
     pub row_count: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TaskRecord {
-    pub name: String,
-    pub anchor: Option<String>,
-    pub hops: u32,
+    pub origin_project_id: String,
+    pub acquired_at: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewHistoryEntry {
     pub seq: i64,
+    pub project_id: String,
     pub revision: i64,
     pub action: String,
     pub a: String,
@@ -46,345 +65,17 @@ pub struct ReviewHistoryEntry {
     pub created_at: String,
 }
 
-fn now_utc_string() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    chrono::DateTime::from_timestamp(secs, 0)
-        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-        .unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
+/// SQL 查询层严格隔离读取指定项目的全部观察行（支持卡号/空卡号单筛）。
+pub(crate) fn read_rows_for_project(conn: &Connection, project_id: &str) -> Res<Vec<Row>> {
+    read_rows_for_project_filtered(conn, project_id, &CardFilter::All)
 }
 
-fn table_has_column(tx: &Transaction<'_>, table: &str, column: &str) -> rusqlite::Result<bool> {
-    let mut stmt = tx.prepare(&format!("PRAGMA table_info({table})"))?;
-    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-    for c in cols {
-        if c? == column {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn ensure_column(
-    tx: &Transaction<'_>,
-    table: &str,
-    column: &str,
-    ddl_type: &str,
-) -> rusqlite::Result<()> {
-    if !table_has_column(tx, table, column)? {
-        tx.execute(
-            &format!("ALTER TABLE {table} ADD COLUMN {column} {ddl_type}"),
-            [],
-        )?;
-    }
-    Ok(())
-}
-
-fn create_v2_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS info(uid TEXT PRIMARY KEY,revision INTEGER,version INTEGER);
- INSERT INTO info SELECT lower(hex(randomblob(16))),0,2 WHERE NOT EXISTS(SELECT 1 FROM info);
- CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY,detail TEXT NOT NULL,migrated_at TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS batch(
-     hash TEXT PRIMARY KEY,
-     meta TEXT,
-     file_hash TEXT NOT NULL DEFAULT '',
-     source_hash TEXT NOT NULL DEFAULT '',
-     sheet_name TEXT NOT NULL DEFAULT '',
-     mapping_version TEXT NOT NULL DEFAULT '',
-     rules_version TEXT NOT NULL DEFAULT '',
-     rules_digest TEXT NOT NULL DEFAULT '',
-     reconciled_summary TEXT NOT NULL DEFAULT ''
- );
- CREATE UNIQUE INDEX IF NOT EXISTS idx_batch_source_sheet ON batch(source_hash, sheet_name);
- CREATE TABLE IF NOT EXISTS obs(
-     id TEXT PRIMARY KEY,
-     batch TEXT REFERENCES batch ON DELETE CASCADE,
-     owner TEXT,
-     src TEXT,
-     dst TEXT,
-     stamp TEXT,
-     amount INTEGER,
-     bal INTEGER,
-     evidence TEXT,
-     note TEXT,
-     currency TEXT NOT NULL DEFAULT 'CNY',
-     orig_seq INTEGER NOT NULL DEFAULT 0,
-     ledger_seq INTEGER,
-     source_id TEXT NOT NULL DEFAULT '',
-     orig_sheet TEXT NOT NULL DEFAULT '',
-     orig_row INTEGER,
-     orig_page TEXT NOT NULL DEFAULT '',
-     page_seq TEXT NOT NULL DEFAULT '',
-     verify_status TEXT NOT NULL DEFAULT '',
-     self_card TEXT NOT NULL DEFAULT '',
-     counter_name TEXT NOT NULL DEFAULT '',
-     counter_bank TEXT NOT NULL DEFAULT '',
-     bank_ref TEXT NOT NULL DEFAULT '',
-     summary TEXT NOT NULL DEFAULT '',
-     extra_json TEXT NOT NULL DEFAULT '{}'
- );
- CREATE INDEX IF NOT EXISTS ledger ON obs(owner,stamp);
- CREATE INDEX IF NOT EXISTS idx_obs_batch_ledger ON obs(batch,ledger_seq,orig_seq);
- CREATE TABLE IF NOT EXISTS pairs(a TEXT PRIMARY KEY REFERENCES obs ON DELETE CASCADE,b TEXT UNIQUE REFERENCES obs ON DELETE CASCADE);
- CREATE TABLE IF NOT EXISTS tasks(name TEXT PRIMARY KEY,anchor TEXT REFERENCES obs ON DELETE SET NULL,hops INT);
- CREATE TABLE IF NOT EXISTS runs(name TEXT,revision INT,n INT,PRIMARY KEY(name,revision));
- CREATE TABLE IF NOT EXISTS quarantine(id TEXT PRIMARY KEY,batch TEXT REFERENCES batch ON DELETE CASCADE,sheet TEXT,line INT,col TEXT,code TEXT,raw_value TEXT,detail TEXT,owner TEXT,stamp TEXT,amount INT,raw_line TEXT);
- CREATE TABLE IF NOT EXISTS review_decisions(a TEXT NOT NULL REFERENCES obs ON DELETE CASCADE,b TEXT NOT NULL REFERENCES obs ON DELETE CASCADE,kind TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(a,b));
- CREATE TABLE IF NOT EXISTS review_history(
-     seq INTEGER PRIMARY KEY AUTOINCREMENT,
-     revision INTEGER NOT NULL,
-     action TEXT NOT NULL,
-     a TEXT NOT NULL,
-     b TEXT NOT NULL,
-     kind TEXT NOT NULL,
-     reason TEXT NOT NULL,
-     created_at TEXT NOT NULL
- );",
-    )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO schema_migrations(version,detail,migrated_at) VALUES(2,'initial v2 schema',?1)",
-        [now_utc_string()],
-    )?;
-    Ok(())
-}
-
-fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
-}
-
-/// 从旧 v1 `batch.meta`（`format!("{:?}", BTreeMap)` 文本）中提取指定键的值。
-fn extract_debug_map_value(meta_str: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\": \"");
-    let start = meta_str.find(&needle)? + needle.len();
-    let rest = &meta_str[start..];
-    let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => return Some(out),
-            '\\' => {
-                if let Some(esc) = chars.next() {
-                    out.push(esc);
-                } else {
-                    return None;
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    None
-}
-
-/// 从旧 v1 `batch.meta` 的 `完整性依据`（如 `表=CSV，...`）提取工作表名。
-fn extract_sheet_from_v1_meta(meta_str: &str) -> Option<String> {
-    let integrity = extract_debug_map_value(meta_str, "完整性依据")?;
-    let start = integrity.find("表=")? + "表=".len();
-    let rest = &integrity[start..];
-    let end = rest
-        .find(['，', ',', '）', ')', '；', ';'])
-        .unwrap_or(rest.len());
-    let sheet = rest[..end].trim();
-    if sheet.is_empty() {
-        None
-    } else {
-        Some(sheet.to_owned())
-    }
-}
-
-/// 从旧 v1 `obs.evidence`（形如 `A 流水!2 · src.csv CSV 第2行` 或 `A Sheet!2 · ...`）提取统一工作表名。
-fn extract_sheet_from_v1_evidences(evidences: &[String]) -> Option<String> {
-    let mut sheets = BTreeSet::new();
-    for ev in evidences {
-        if let Some((_, right)) = ev.split_once(" · ") {
-            let tokens: Vec<&str> = right.split_whitespace().collect();
-            if tokens.len() >= 3 {
-                let cand = tokens[tokens.len() - 2];
-                if !cand.is_empty() && cand != "流水" {
-                    sheets.insert(cand.to_owned());
-                    continue;
-                }
-            }
-        }
-        if let Some((left, _)) = ev.split_once('!') {
-            if let Some(sheet) = left.split_whitespace().last() {
-                if !sheet.is_empty() {
-                    sheets.insert(sheet.to_owned());
-                }
-            }
-        }
-    }
-    if sheets.len() == 1 {
-        sheets.into_iter().next()
-    } else {
-        None
-    }
-}
-
-/// 事务化 v1 -> v2 迁移：任意步骤失败自动回滚，绝不留下半迁移状态。
-fn migrate_v1_to_v2(db: &mut Connection) -> Res<()> {
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-    // 1. 补齐 batch 结构化来源/工作表/映射/规则摘要列并回填旧数据（尽量从旧 meta / evidence 还原真实原件摘要与原表名）
-    ensure_column(&tx, "batch", "file_hash", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "batch", "source_hash", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "batch", "sheet_name", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "batch", "mapping_version", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "batch", "rules_version", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "batch", "rules_digest", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(
-        &tx,
-        "batch",
-        "reconciled_summary",
-        "TEXT NOT NULL DEFAULT ''",
-    )?;
-
-    let v1_batches: Vec<(String, String)> = {
-        let mut q = tx.prepare("SELECT hash, COALESCE(meta, '') FROM batch ORDER BY rowid ASC")?;
-        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut claimed_pairs: BTreeSet<(String, String)> = BTreeSet::new();
-    for (old_hash, old_meta) in v1_batches {
-        let evs: Vec<String> = {
-            let mut q = tx.prepare("SELECT COALESCE(evidence, '') FROM obs WHERE batch=?1")?;
-            let rows = q.query_map([&old_hash], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        let extracted_src = extract_debug_map_value(&old_meta, "原件摘要")
-            .filter(|s| is_sha256_hex(s))
-            .map(|s| s.to_ascii_lowercase());
-        let extracted_sheet = extract_sheet_from_v1_meta(&old_meta)
-            .or_else(|| extract_sheet_from_v1_evidences(&evs))
-            .unwrap_or_else(|| "流水".to_owned());
-
-        let candidate_src = extracted_src.unwrap_or_else(|| old_hash.clone());
-        let (final_src, final_sheet) =
-            if claimed_pairs.insert((candidate_src.clone(), extracted_sheet.clone())) {
-                (candidate_src, extracted_sheet)
-            } else {
-                claimed_pairs.insert((old_hash.clone(), "流水".to_owned()));
-                (old_hash.clone(), "流水".to_owned())
-            };
-
-        tx.execute(
-            "UPDATE batch SET
-                file_hash = CASE WHEN file_hash = '' THEN ?1 ELSE file_hash END,
-                source_hash = CASE WHEN source_hash = '' THEN ?2 ELSE source_hash END,
-                sheet_name = CASE WHEN sheet_name = '' THEN ?3 ELSE sheet_name END,
-                mapping_version = CASE WHEN mapping_version = '' THEN 'v1-migrated' ELSE mapping_version END
-             WHERE hash = ?1",
-            params![old_hash, final_src, final_sheet],
-        )?;
-    }
-    tx.execute(
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_batch_source_sheet ON batch(source_hash, sheet_name)",
-        [],
-    )?;
-
-    // 2. 补齐 obs 结构化币种/排序/来源/卡号/参考号/扩展字段列
-    ensure_column(&tx, "obs", "currency", "TEXT NOT NULL DEFAULT 'CNY'")?;
-    ensure_column(&tx, "obs", "orig_seq", "INTEGER NOT NULL DEFAULT 0")?;
-    ensure_column(&tx, "obs", "ledger_seq", "INTEGER")?;
-    ensure_column(&tx, "obs", "source_id", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "obs", "orig_sheet", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "obs", "orig_row", "INTEGER")?;
-    ensure_column(&tx, "obs", "orig_page", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "obs", "page_seq", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "obs", "verify_status", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "obs", "self_card", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "obs", "counter_name", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "obs", "counter_bank", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "obs", "bank_ref", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "obs", "summary", "TEXT NOT NULL DEFAULT ''")?;
-    ensure_column(&tx, "obs", "extra_json", "TEXT NOT NULL DEFAULT '{}'")?;
-    tx.execute(
-        "CREATE INDEX IF NOT EXISTS idx_obs_batch_ledger ON obs(batch,ledger_seq,orig_seq)",
-        [],
-    )?;
-
-    // 为 v1 历史 obs 回填 orig_row / orig_seq（从 id 的 `:行号` 提取）
-    let v1_obs: Vec<(String, String)> = {
-        let mut q = tx.prepare("SELECT id, batch FROM obs ORDER BY rowid ASC")?;
-        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let mut seq_by_batch: BTreeMap<String, i64> = BTreeMap::new();
-    for (id, batch) in v1_obs {
-        let seq = seq_by_batch.entry(batch).or_insert(0);
-        *seq += 1;
-        let orig_row = id.rsplit_once(':').and_then(|(_, n)| n.parse::<i64>().ok());
-        tx.execute(
-            "UPDATE obs SET orig_seq = CASE WHEN orig_seq = 0 THEN ?1 ELSE orig_seq END,
-                            orig_row = COALESCE(orig_row, ?2)
-             WHERE id = ?3",
-            params![*seq, orig_row, id],
-        )?;
-    }
-
-    // 3. 补齐增量表与复核历史表，并同步旧 pairs 到 review_decisions
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS quarantine(id TEXT PRIMARY KEY,batch TEXT REFERENCES batch ON DELETE CASCADE,sheet TEXT,line INT,col TEXT,code TEXT,raw_value TEXT,detail TEXT,owner TEXT,stamp TEXT,amount INT,raw_line TEXT);
- CREATE TABLE IF NOT EXISTS review_decisions(a TEXT NOT NULL REFERENCES obs ON DELETE CASCADE,b TEXT NOT NULL REFERENCES obs ON DELETE CASCADE,kind TEXT NOT NULL,reason TEXT NOT NULL,PRIMARY KEY(a,b));
- CREATE TABLE IF NOT EXISTS review_history(
-     seq INTEGER PRIMARY KEY AUTOINCREMENT,
-     revision INTEGER NOT NULL,
-     action TEXT NOT NULL,
-     a TEXT NOT NULL,
-     b TEXT NOT NULL,
-     kind TEXT NOT NULL,
-     reason TEXT NOT NULL,
-     created_at TEXT NOT NULL
- );
- CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY,detail TEXT NOT NULL,migrated_at TEXT NOT NULL);
- INSERT OR IGNORE INTO review_decisions(a,b,kind,reason)
-   SELECT CASE WHEN a<=b THEN a ELSE b END, CASE WHEN a<=b THEN b ELSE a END, 'confirmed', '' FROM pairs;",
-    )?;
-
-    // 4. 登记迁移版本并推进 info.version = 2
-    tx.execute(
-        "INSERT OR REPLACE INTO schema_migrations(version,detail,migrated_at) VALUES(2,'v1->v2 transactional migration',?1)",
-        [now_utc_string()],
-    )?;
-    let updated = tx.execute(
-        "UPDATE info SET version = ?1 WHERE version = 1",
-        [SCHEMA_VERSION],
-    )?;
-    if updated != 1 {
-        return Err("迁移更新 info.version 失败，已回滚".into());
-    }
-
-    // 5. 提交前验证外键一致性
-    {
-        let mut fk = tx.prepare("PRAGMA foreign_key_check")?;
-        if fk.query_map([], |_| Ok(()))?.next().is_some() {
-            return Err("迁移后外键检查失败，已原子回滚".into());
-        }
-    }
-
-    tx.commit()?;
-    Ok(())
-}
-
-fn read_rows_from_conn(conn: &Connection) -> Res<Vec<Row>> {
-    let mut q = conn.prepare(
-        "SELECT id,owner,src,dst,currency,stamp,amount,bal,orig_seq,ledger_seq,
-                source_id,orig_sheet,orig_row,orig_page,page_seq,verify_status,
-                self_card,counter_name,counter_bank,bank_ref,summary,extra_json,
-                evidence,note
-         FROM obs
-         ORDER BY substr(stamp,1,10),
-                  CASE WHEN ledger_seq IS NOT NULL THEN 0 ELSE 1 END,
-                  ledger_seq,
-                  stamp,
-                  orig_seq,
-                  id",
-    )?;
-    let rows = q.query_map([], |r| {
+pub(crate) fn read_rows_for_project_filtered(
+    conn: &Connection,
+    project_id: &str,
+    card_filter: &CardFilter,
+) -> Res<Vec<Row>> {
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Row> {
         let extra_raw: String = r.get(21)?;
         let extra_fields = decode_string_map_json(&extra_raw).unwrap_or_default();
         Ok(Row {
@@ -415,20 +106,93 @@ fn read_rows_from_conn(conn: &Connection) -> Res<Vec<Row>> {
             evidence: r.get(22)?,
             note: r.get(23)?,
         })
-    })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    };
+
+    match card_filter {
+        CardFilter::All => {
+            let mut q = conn.prepare(
+                "SELECT o.id,o.owner,o.src,o.dst,o.currency,o.stamp,o.amount,o.bal,o.orig_seq,o.ledger_seq,
+                        o.source_id,o.orig_sheet,o.orig_row,o.orig_page,o.page_seq,o.verify_status,
+                        o.self_card,o.counter_name,o.counter_bank,o.bank_ref,o.summary,o.extra_json,
+                        o.evidence,o.note
+                 FROM obs o
+                 INNER JOIN project_batches pb ON pb.batch_hash = o.batch
+                 WHERE pb.project_id = ?1
+                 ORDER BY substr(o.stamp,1,10),
+                          CASE WHEN o.ledger_seq IS NOT NULL THEN 0 ELSE 1 END,
+                          o.ledger_seq,
+                          o.stamp,
+                          o.orig_seq,
+                          o.id",
+            )?;
+            let rows = q.query_map([project_id], map_row)?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        }
+        CardFilter::BlankCardOnly => {
+            let mut q = conn.prepare(
+                "SELECT o.id,o.owner,o.src,o.dst,o.currency,o.stamp,o.amount,o.bal,o.orig_seq,o.ledger_seq,
+                        o.source_id,o.orig_sheet,o.orig_row,o.orig_page,o.page_seq,o.verify_status,
+                        o.self_card,o.counter_name,o.counter_bank,o.bank_ref,o.summary,o.extra_json,
+                        o.evidence,o.note
+                 FROM obs o
+                 INNER JOIN project_batches pb ON pb.batch_hash = o.batch
+                 WHERE pb.project_id = ?1 AND trim(o.self_card) = ''
+                 ORDER BY substr(o.stamp,1,10),
+                          CASE WHEN o.ledger_seq IS NOT NULL THEN 0 ELSE 1 END,
+                          o.ledger_seq,
+                          o.stamp,
+                          o.orig_seq,
+                          o.id",
+            )?;
+            let rows = q.query_map([project_id], map_row)?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        }
+        CardFilter::Card(card_no) => {
+            let mut q = conn.prepare(
+                "SELECT o.id,o.owner,o.src,o.dst,o.currency,o.stamp,o.amount,o.bal,o.orig_seq,o.ledger_seq,
+                        o.source_id,o.orig_sheet,o.orig_row,o.orig_page,o.page_seq,o.verify_status,
+                        o.self_card,o.counter_name,o.counter_bank,o.bank_ref,o.summary,o.extra_json,
+                        o.evidence,o.note
+                 FROM obs o
+                 INNER JOIN project_batches pb ON pb.batch_hash = o.batch
+                 WHERE pb.project_id = ?1 AND trim(o.self_card) = ?2
+                 ORDER BY substr(o.stamp,1,10),
+                          CASE WHEN o.ledger_seq IS NOT NULL THEN 0 ELSE 1 END,
+                          o.ledger_seq,
+                          o.stamp,
+                          o.orig_seq,
+                          o.id",
+            )?;
+            let rows = q.query_map(params![project_id, card_no.trim()], map_row)?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        }
+    }
 }
 
-fn read_decisions_from_conn(conn: &Connection) -> Res<Vec<Decision>> {
+/// SQL 查询层严格隔离读取指定项目的复核决定（仅包含两端均位于该项目已引用批次中的决定）。
+pub(crate) fn read_decisions_for_project(
+    conn: &Connection,
+    project_id: &str,
+) -> Res<Vec<Decision>> {
     let mut out = Vec::new();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut q = conn.prepare("SELECT a,b,kind,reason FROM review_decisions ORDER BY rowid ASC")?;
-    for item in q.query_map([], |r| {
-        let a: String = r.get(0)?;
-        let b: String = r.get(1)?;
-        let kind_s: String = r.get(2)?;
-        let reason: String = r.get(3)?;
-        Ok((a, b, kind_s, reason))
+    let mut q = conn.prepare(
+        "SELECT d.a, d.b, d.kind, d.reason
+         FROM review_decisions d
+         INNER JOIN obs oa ON oa.id = d.a
+         INNER JOIN project_batches pba ON pba.batch_hash = oa.batch AND pba.project_id = d.project_id
+         INNER JOIN obs ob ON ob.id = d.b
+         INNER JOIN project_batches pbb ON pbb.batch_hash = ob.batch AND pbb.project_id = d.project_id
+         WHERE d.project_id = ?1
+         ORDER BY d.rowid ASC",
+    )?;
+    for item in q.query_map([project_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
     })? {
         let (a, b, kind_s, reason) = item?;
         if let Some(kind) = ReviewKind::parse(&kind_s) {
@@ -437,24 +201,67 @@ fn read_decisions_from_conn(conn: &Connection) -> Res<Vec<Decision>> {
             out.push(Decision { a, b, kind, reason });
         }
     }
-    // 兼容直接由早期 ledger pair 写入的 pairs 表
-    let mut qp = conn.prepare("SELECT a,b FROM pairs ORDER BY rowid ASC")?;
-    for item in qp.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-        let (a, b) = item?;
-        let (k1, k2) = pair_key(&a, &b);
-        if seen.insert((k1.to_owned(), k2.to_owned())) {
-            out.push(Decision {
-                a,
-                b,
-                kind: ReviewKind::Confirmed,
-                reason: String::new(),
-            });
-        }
-    }
     Ok(out)
 }
 
-fn bump_revision_checked(tx: &Transaction<'_>, expected_rev: Option<i64>) -> Res<i64> {
+/// SQL 查询层严格隔离读取指定项目的已确认身份关系（待确认/已撤销卡绝不进入召回上下文）。
+pub(crate) fn read_identity_context_for_project(
+    conn: &Connection,
+    project_id: &str,
+) -> Res<IdentityContext> {
+    let accounts: Vec<ConfirmedAccountIdentity> = {
+        let mut q = conn.prepare(
+            "SELECT a.id, a.ledger_key, a.master_account, a.principal_id, p.name
+             FROM accounts a
+             LEFT JOIN principals p ON p.id = a.principal_id AND p.project_id = a.project_id
+             WHERE a.project_id = ?1 AND a.confirmed = 1
+             ORDER BY a.rowid ASC",
+        )?;
+        let rows = q.query_map([project_id], |r| {
+            Ok(ConfirmedAccountIdentity {
+                account_id: r.get(0)?,
+                ledger_key: r.get(1)?,
+                master_account: r.get(2)?,
+                principal_id: r.get(3)?,
+                principal_name: r.get(4)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let cards: Vec<ConfirmedCardBinding> = {
+        let mut q = conn.prepare(
+            "SELECT c.account_id, c.card_no, c.valid_from, c.valid_to
+             FROM account_cards c
+             INNER JOIN accounts a ON a.id = c.account_id AND a.project_id = c.project_id
+             WHERE c.project_id = ?1 AND c.status = 'confirmed' AND a.confirmed = 1
+             ORDER BY c.rowid ASC",
+        )?;
+        let rows = q.query_map([project_id], |r| {
+            Ok(ConfirmedCardBinding {
+                account_id: r.get(0)?,
+                card_no: r.get(1)?,
+                valid_from: r.get(2)?,
+                valid_to: r.get(3)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    let managed_cards: BTreeSet<String> = {
+        let mut q = conn.prepare("SELECT card_no FROM account_cards WHERE project_id = ?1")?;
+        let rows = q.query_map([project_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<BTreeSet<_>>>()?
+    };
+
+    Ok(IdentityContext::from_confirmed_with_managed_cards(
+        accounts,
+        cards,
+        managed_cards,
+    ))
+}
+
+pub(crate) fn bump_revision_checked(tx: &Transaction<'_>, expected_rev: Option<i64>) -> Res<i64> {
     if let Some(exp) = expected_rev {
         let changed = tx.execute(
             "UPDATE info SET revision = revision + 1 WHERE revision = ?1",
@@ -476,7 +283,8 @@ fn bump_revision_checked(tx: &Transaction<'_>, expected_rev: Option<i64>) -> Res
     }
 }
 
-pub struct Store(Connection);
+pub struct Store(pub(crate) Connection);
+
 impl Store {
     fn configure_pragmas(db: &Connection) -> Res<()> {
         db.execute_batch(
@@ -511,12 +319,12 @@ impl Store {
             }
             Self::configure_pragmas(&db)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            create_v2_schema(&tx)?;
+            create_v3_schema(&tx)?;
             tx.commit()?;
             return Ok(Self(db));
         }
 
-        // 先只读检查数据库版本，未知版本（如未来 v3 或损坏 v0）直接拒绝且零写入
+        // 先只读检查数据库版本，未知版本（如未来 v99 或损坏 v0）直接拒绝且零写入
         let db_ver: i64 = db
             .query_row("SELECT version FROM info LIMIT 1", [], |r| r.get(0))
             .map_err(|_| "无法读取数据库版本号（原文件未被修改）")?;
@@ -529,12 +337,11 @@ impl Store {
         }
 
         Self::configure_pragmas(&db)?;
-        if db_ver == 1 {
-            migrate_v1_to_v2(&mut db)?;
+        if db_ver < SCHEMA_VERSION {
+            migrate_to_v3(&mut db, db_ver)?;
         } else {
-            // v2 幂等兜底：仅确保必要表存在
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            create_v2_schema(&tx)?;
+            create_v3_schema(&tx)?;
             tx.commit()?;
         }
 
@@ -625,8 +432,7 @@ impl Store {
         Ok(count > 0)
     }
 
-    /// 按解析批次 ID、`(原件摘要, 工作表名)` 或 `v1-migrated` 旧批次文件/原件摘要判断是否已导入，
-    /// 防止原表直导、标准 XLSX 转换重入及 v1 迁移库重复入库，同时绝不影响新库多 Sheet 独立导入。
+    /// 按解析批次 ID、`(原件摘要, 工作表名)` 或 `v1-migrated` 旧批次文件/原件摘要判断是否已导入本机库。
     pub fn has_batch_for(&self, b: &Batch) -> Res<bool> {
         let count: i64 = self.0.query_row(
             "SELECT count(*) FROM batch
@@ -642,15 +448,36 @@ impl Store {
         Ok(count > 0)
     }
 
-    pub fn batches(&self) -> Res<Vec<BatchRecord>> {
+    pub fn has_batch_in_project(&self, project_id: &str, b: &Batch) -> Res<bool> {
+        ensure_project_exists(&self.0, project_id)?;
+        let count: i64 = self.0.query_row(
+            "SELECT count(*) FROM batch b
+             INNER JOIN project_batches pb ON pb.batch_hash = b.hash
+             WHERE pb.project_id = ?5
+               AND (b.hash=?1
+                OR (b.source_hash=?2 AND b.sheet_name=?3)
+                OR (b.mapping_version='v1-migrated' AND (
+                        (b.sheet_name IN (?3, '流水') AND (b.file_hash=?4 OR b.hash=?4 OR b.file_hash=?2 OR b.hash=?2 OR b.source_hash=?2))
+                     OR (?4 != ?2 AND (b.file_hash=?4 OR b.hash=?4))
+                )))",
+            params![b.hash, b.source_hash, b.sheet_name, b.file_hash, project_id],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// 列出本机工作库全部本地批次（仅用于跨年项目引用挑选，不含其他项目派生结果）。
+    pub fn all_local_batches(&self) -> Res<Vec<BatchRecord>> {
         let mut q = self.0.prepare(
             "SELECT b.hash, b.file_hash, b.source_hash, b.sheet_name, b.mapping_version,
                     b.rules_version, b.rules_digest, b.reconciled_summary, b.meta,
-                    COALESCE(min(o.owner), ''), count(o.id)
+                    COALESCE(min(o.owner), ''), count(o.id),
+                    b.origin_project_id, b.acquired_at
              FROM batch b
              LEFT JOIN obs o ON o.batch = b.hash
              GROUP BY b.hash, b.file_hash, b.source_hash, b.sheet_name, b.mapping_version,
-                      b.rules_version, b.rules_digest, b.reconciled_summary, b.meta
+                      b.rules_version, b.rules_digest, b.reconciled_summary, b.meta,
+                      b.origin_project_id, b.acquired_at
              ORDER BY b.rowid ASC",
         )?;
         let rows = q.query_map([], |r| {
@@ -666,43 +493,84 @@ impl Store {
                 meta: r.get(8)?,
                 owner: r.get(9)?,
                 row_count: r.get::<_, i64>(10)? as usize,
+                origin_project_id: r.get(11)?,
+                acquired_at: r.get(12)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// SQL 隔离读取指定项目引用的批次清单。
+    pub fn batches_in_project(&self, project_id: &str) -> Res<Vec<BatchRecord>> {
+        ensure_project_exists(&self.0, project_id)?;
+        let mut q = self.0.prepare(
+            "SELECT b.hash, b.file_hash, b.source_hash, b.sheet_name, b.mapping_version,
+                    b.rules_version, b.rules_digest, b.reconciled_summary, b.meta,
+                    COALESCE(min(o.owner), ''), count(o.id),
+                    b.origin_project_id, b.acquired_at
+             FROM batch b
+             INNER JOIN project_batches pb ON pb.batch_hash = b.hash
+             LEFT JOIN obs o ON o.batch = b.hash
+             WHERE pb.project_id = ?1
+             GROUP BY b.hash, b.file_hash, b.source_hash, b.sheet_name, b.mapping_version,
+                      b.rules_version, b.rules_digest, b.reconciled_summary, b.meta,
+                      b.origin_project_id, b.acquired_at
+             ORDER BY pb.rowid ASC",
+        )?;
+        let rows = q.query_map([project_id], |r| {
+            Ok(BatchRecord {
+                hash: r.get(0)?,
+                file_hash: r.get(1)?,
+                source_hash: r.get(2)?,
+                sheet_name: r.get(3)?,
+                mapping_version: r.get(4)?,
+                rules_version: r.get(5)?,
+                rules_digest: r.get(6)?,
+                reconciled_summary: r.get(7)?,
+                meta: r.get(8)?,
+                owner: r.get(9)?,
+                row_count: r.get::<_, i64>(10)? as usize,
+                origin_project_id: r.get(11)?,
+                acquired_at: r.get(12)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn batches(&self) -> Res<Vec<BatchRecord>> {
+        self.batches_in_project(DEFAULT_PROJECT_ID)
+    }
+
     pub fn tasks(&self) -> Res<Vec<TaskRecord>> {
-        let mut q = self
-            .0
-            .prepare("SELECT name, anchor, hops FROM tasks ORDER BY name ASC")?;
-        let rows = q.query_map([], |r| {
-            Ok(TaskRecord {
-                name: r.get(0)?,
-                anchor: r.get(1)?,
-                hops: r.get::<_, i64>(2)? as u32,
+        self.tasks_in_project(DEFAULT_PROJECT_ID)
+    }
+
+    pub fn review_history_in_project(&self, project_id: &str) -> Res<Vec<ReviewHistoryEntry>> {
+        ensure_project_exists(&self.0, project_id)?;
+        let mut q = self.0.prepare(
+            "SELECT seq, project_id, revision, action, a, b, kind, reason, created_at
+             FROM review_history
+             WHERE project_id = ?1
+             ORDER BY seq ASC",
+        )?;
+        let rows = q.query_map([project_id], |r| {
+            Ok(ReviewHistoryEntry {
+                seq: r.get(0)?,
+                project_id: r.get(1)?,
+                revision: r.get(2)?,
+                action: r.get(3)?,
+                a: r.get(4)?,
+                b: r.get(5)?,
+                kind: r.get(6)?,
+                reason: r.get(7)?,
+                created_at: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn review_history(&self) -> Res<Vec<ReviewHistoryEntry>> {
-        let mut q = self.0.prepare(
-            "SELECT seq, revision, action, a, b, kind, reason, created_at
-             FROM review_history ORDER BY seq ASC",
-        )?;
-        let rows = q.query_map([], |r| {
-            Ok(ReviewHistoryEntry {
-                seq: r.get(0)?,
-                revision: r.get(1)?,
-                action: r.get(2)?,
-                a: r.get(3)?,
-                b: r.get(4)?,
-                kind: r.get(5)?,
-                reason: r.get(6)?,
-                created_at: r.get(7)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        self.review_history_in_project(DEFAULT_PROJECT_ID)
     }
 
     pub fn cipher_version(&self) -> Res<String> {
@@ -740,7 +608,14 @@ impl Store {
         Ok(ver)
     }
 
-    fn add_inner(&mut self, b: &Batch, expected_rev: Option<i64>) -> Res<bool> {
+    fn add_to_project_inner(
+        &mut self,
+        project_id: &str,
+        b: &Batch,
+        purpose: &str,
+        expected_rev: Option<i64>,
+        identity_merge: Option<&ImportIdentityMergeSpec>,
+    ) -> Res<(bool, Option<String>)> {
         for r in &b.rows {
             if r.currency != "CNY" {
                 return Err(format!("拒绝写入非 CNY 币种观察：{}（{}）", r.id, r.currency).into());
@@ -749,6 +624,7 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_project_exists(&tx, project_id)?;
         if let Some(exp) = expected_rev {
             let actual: i64 =
                 tx.query_row("SELECT revision FROM info LIMIT 1", [], |r| r.get(0))?;
@@ -760,11 +636,9 @@ impl Store {
             }
         }
 
-        // 检查同批次 ID、同 (source_hash, sheet_name) 或 v1-migrated 旧批次文件/原件摘要是否已存在
-        // （防重复导入、防转换重入重复、防 v1 迁移库重导旧文件，同时绝不影响新库多 Sheet 独立导入）
-        let existing: Option<(String, String)> = {
+        let existing: Option<(String, String, String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT hash, mapping_version FROM batch
+                "SELECT hash, mapping_version, origin_project_id, acquired_at FROM batch
                  WHERE hash=?1
                     OR (source_hash=?2 AND sheet_name=?3)
                     OR (mapping_version='v1-migrated' AND (
@@ -775,34 +649,57 @@ impl Store {
             )?;
             let mut rows = stmt.query(params![b.hash, b.source_hash, b.sheet_name, b.file_hash])?;
             if let Some(r) = rows.next()? {
-                Some((r.get(0)?, r.get(1)?))
+                Some((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             } else {
                 None
             }
         };
-        if let Some((exist_hash, exist_map)) = existing {
-            if exist_hash == b.hash
-                || exist_map == b.mapping_version
-                || exist_map == "v1-migrated"
-                || exist_map == "standard-v1"
-                || b.mapping_version == "standard-v1"
-            {
-                return Ok(false);
+        if let Some((exist_hash, exist_map, origin_proj, acq_at)) = existing {
+            let in_this_project: i64 = tx.query_row(
+                "SELECT count(*) FROM project_batches WHERE project_id=?1 AND batch_hash=?2",
+                params![project_id, exist_hash],
+                |r| r.get(0),
+            )?;
+            if in_this_project > 0 {
+                if exist_hash == b.hash
+                    || exist_map == b.mapping_version
+                    || exist_map == "v1-migrated"
+                    || exist_map == "standard-v1"
+                    || b.mapping_version == "standard-v1"
+                {
+                    // 重复导入幂等：直接返回 (false, None)，绝不修改已有身份关系或推进修订号！
+                    return Ok((false, None));
+                }
+                return Err(format!(
+                    "同原件（{}）工作表「{}」已按另一映射版本（{}）导入，请先删除旧批次再按新映射（{}）重导",
+                    &b.source_hash[..b.source_hash.len().min(12)],
+                    b.sheet_name,
+                    exist_map,
+                    b.mapping_version
+                )
+                .into());
             }
             return Err(format!(
-                "同原件（{}）工作表「{}」已按另一映射版本（{}）导入，请先删除旧批次再按新映射（{}）重导",
-                &b.source_hash[..b.source_hash.len().min(12)],
-                b.sheet_name,
-                exist_map,
-                b.mapping_version
+                "本机工作库已存在该批次 {}（原始来源项目：{origin_proj}，取得时间：{acq_at}），请通过「引用历史批次」确认引用目的后引入项目「{project_id}」，绝不静默复制或改写来源",
+                &exist_hash[..exist_hash.len().min(12)]
             )
             .into());
         }
 
+        let now = now_utc_string();
+        let obj_uid = gen_uid(&tx, "batch")?;
         let reconciled_summary = b.summary.reconciled_days.join("\n");
+        let period_summary = if !b.summary.actual_period.trim().is_empty() {
+            b.summary.actual_period.clone()
+        } else {
+            b.summary.declared_period.clone()
+        };
         tx.execute(
-            "INSERT INTO batch(hash,meta,file_hash,source_hash,sheet_name,mapping_version,rules_version,rules_digest,reconciled_summary)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            "INSERT INTO batch(
+                hash,meta,file_hash,source_hash,sheet_name,mapping_version,
+                rules_version,rules_digest,reconciled_summary,object_uid,
+                origin_project_id,acquired_at,owner_hint,period_summary,row_count_hint
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![
                 b.hash,
                 b.meta,
@@ -812,19 +709,36 @@ impl Store {
                 b.mapping_version,
                 b.rules_version,
                 b.rules_digest,
-                reconciled_summary
+                reconciled_summary,
+                obj_uid,
+                project_id,
+                now,
+                b.summary.owner,
+                period_summary,
+                b.rows.len() as i64
             ],
+        )?;
+        let ref_purpose = if purpose.trim().is_empty() {
+            "本机首次导入"
+        } else {
+            purpose.trim()
+        };
+        tx.execute(
+            "INSERT INTO project_batches(project_id,batch_hash,source_project_id,acquired_at,purpose,referenced_at)
+             VALUES(?1,?2,?1,?3,?4,?3)",
+            params![project_id, b.hash, now, ref_purpose],
         )?;
 
         for r in &b.rows {
             let extra_json = encode_string_map_json(&r.meta.extra_fields);
+            let time_prec = infer_time_precision(&r.stamp);
             tx.execute(
                 "INSERT INTO obs(
                     id,batch,owner,src,dst,stamp,amount,bal,evidence,note,
                     currency,orig_seq,ledger_seq,source_id,orig_sheet,orig_row,
                     orig_page,page_seq,verify_status,self_card,counter_name,
-                    counter_bank,bank_ref,summary,extra_json
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
+                    counter_bank,bank_ref,summary,extra_json,time_precision
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
                 params![
                     r.id,
                     b.hash,
@@ -850,7 +764,8 @@ impl Store {
                     r.meta.counter_bank,
                     r.meta.bank_ref,
                     r.meta.summary,
-                    extra_json
+                    extra_json,
+                    time_prec
                 ],
             )?;
         }
@@ -875,17 +790,196 @@ impl Store {
             )?;
         }
 
+        // 若为「写入并归并」，在同一 SQLCipher 写事务内原子完成主体存在性校验、账户不静默改绑校验与待核卡绑定，任一步失败整体回滚！
+        let merged_account_id = if let Some(spec) = identity_merge {
+            let ledger_key = spec.ledger_key.trim();
+            let target_pid = spec.target_principal_id.trim();
+            if ledger_key.is_empty() || target_pid.is_empty() {
+                return Err("写入并归并缺少有效的账簿标识或目标主体 ID，已整体回滚".into());
+            }
+            let prin_ok: i64 = tx.query_row(
+                "SELECT count(*) FROM principals WHERE project_id = ?1 AND id = ?2",
+                params![project_id, target_pid],
+                |r| r.get(0),
+            )?;
+            if prin_ok == 0 {
+                return Err(format!(
+                    "目标主体「{target_pid}」不存在于项目「{project_id}」中，已整体回滚（未写入批次）"
+                )
+                .into());
+            }
+
+            let existing_acct: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT id, principal_id FROM accounts WHERE project_id = ?1 AND ledger_key = ?2",
+                    params![project_id, ledger_key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+
+            let acct_id = match existing_acct {
+                Some((_eid, Some(cur_pid))) if cur_pid != target_pid => {
+                    return Err(format!(
+                        "账簿「{ledger_key}」已归属另一主体「{cur_pid}」，禁止静默改绑至「{target_pid}」（请先显式撤销原归属关系），本次导入已整体回滚"
+                    )
+                    .into());
+                }
+                Some((eid, _)) => {
+                    tx.execute(
+                        "UPDATE accounts
+                         SET principal_id = ?1,
+                             bank_name = CASE WHEN ?2 != '' THEN ?2 ELSE bank_name END,
+                             account_name = CASE WHEN ?3 != '' THEN ?3 ELSE account_name END,
+                             source_basis = CASE WHEN ?4 != '' THEN ?4 ELSE source_basis END,
+                             confirmed = 1
+                         WHERE project_id = ?5 AND id = ?6",
+                        params![
+                            target_pid,
+                            spec.bank_name.trim(),
+                            spec.account_name.trim(),
+                            spec.source_basis.trim(),
+                            project_id,
+                            eid
+                        ],
+                    )?;
+                    eid
+                }
+                None => {
+                    let aid = gen_uid(&tx, "acct")?;
+                    tx.execute(
+                        "INSERT INTO accounts(
+                            id,project_id,principal_id,ledger_key,master_account,bank_name,
+                            account_name,currency,source_basis,confirmed,created_at
+                         ) VALUES(?1,?2,?3,?4,NULL,?5,?6,'CNY',?7,1,?8)",
+                        params![
+                            aid,
+                            project_id,
+                            target_pid,
+                            ledger_key,
+                            spec.bank_name.trim(),
+                            spec.account_name.trim(),
+                            spec.source_basis.trim(),
+                            now
+                        ],
+                    )?;
+                    aid
+                }
+            };
+
+            let mut seen_cards = BTreeSet::new();
+            for raw_card in &spec.pending_cards {
+                let card_no = raw_card.trim();
+                if card_no.is_empty()
+                    || card_no == ledger_key
+                    || !seen_cards.insert(card_no.to_owned())
+                {
+                    continue;
+                }
+                // 若该卡号在当前项目已确认归属另一账户，严禁吞错或静默覆盖，整体回滚！
+                let conflict_acct: Option<String> = tx
+                    .query_row(
+                        "SELECT account_id FROM account_cards
+                         WHERE project_id = ?1 AND card_no = ?2 AND status = 'confirmed' AND account_id != ?3
+                         LIMIT 1",
+                        params![project_id, card_no, acct_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(other_acct) = conflict_acct {
+                    return Err(format!(
+                        "关联卡号「{card_no}」已确认归属于另一账户「{other_acct}」，禁止静默改绑，本次导入已整体回滚"
+                    )
+                    .into());
+                }
+                let already_on_acct: i64 = tx.query_row(
+                    "SELECT count(*) FROM account_cards
+                     WHERE project_id = ?1 AND account_id = ?2 AND card_no = ?3",
+                    params![project_id, acct_id, card_no],
+                    |r| r.get(0),
+                )?;
+                if already_on_acct == 0 {
+                    let cid = gen_uid(&tx, "card")?;
+                    tx.execute(
+                        "INSERT INTO account_cards(
+                            id,project_id,account_id,card_no,valid_from,valid_to,
+                            source_basis,status,confirmed_at,revoked_at,revoke_reason
+                         ) VALUES(?1,?2,?3,?4,'','',?5,'pending','','','')",
+                        params![
+                            cid,
+                            project_id,
+                            acct_id,
+                            card_no,
+                            "原表开户页提取（待人工确认卡有效期）"
+                        ],
+                    )?;
+                }
+            }
+
+            Some(acct_id)
+        } else {
+            None
+        };
+
+        clear_project_cache(&tx, project_id)?;
+        mark_project_tasks_needs_refresh(
+            &tx,
+            project_id,
+            Some(&b.summary.owner),
+            &format!(
+                "项目新增批次 {}（本方 {}，{} 行）",
+                &b.hash[..b.hash.len().min(12)],
+                b.summary.owner,
+                b.rows.len()
+            ),
+        )?;
         bump_revision_checked(&tx, expected_rev)?;
+        bump_project_revision(&tx, project_id)?;
         tx.commit()?;
-        Ok(true)
+        Ok((true, merged_account_id))
     }
 
     pub fn add(&mut self, b: &Batch) -> Res<bool> {
-        self.add_inner(b, None)
+        Ok(self
+            .add_to_project_inner(DEFAULT_PROJECT_ID, b, "本机首次导入", None, None)?
+            .0)
     }
 
     pub fn add_if_revision(&mut self, b: &Batch, expected_rev: i64) -> Res<bool> {
-        self.add_inner(b, Some(expected_rev))
+        Ok(self
+            .add_to_project_inner(
+                DEFAULT_PROJECT_ID,
+                b,
+                "本机首次导入",
+                Some(expected_rev),
+                None,
+            )?
+            .0)
+    }
+
+    pub fn add_to_project(
+        &mut self,
+        project_id: &str,
+        b: &Batch,
+        purpose: &str,
+        expected_rev: Option<i64>,
+    ) -> Res<bool> {
+        Ok(self
+            .add_to_project_inner(project_id, b, purpose, expected_rev, None)?
+            .0)
+    }
+
+    /// 单一 SQLCipher 写事务原子完成「导入批次 + 人工确认归并主体 + 待核卡登记」：
+    /// 任一步骤失败（含主体不存在、账簿已归属其他主体、卡号冲突或约束错误）整体回滚且绝不吞错；
+    /// 重复导入返回 `(false, None)`，绝不修改已有身份关系或推进修订号。
+    pub fn add_to_project_with_identity_merge(
+        &mut self,
+        project_id: &str,
+        b: &Batch,
+        purpose: &str,
+        expected_rev: Option<i64>,
+        merge_spec: &ImportIdentityMergeSpec,
+    ) -> Res<(bool, Option<String>)> {
+        self.add_to_project_inner(project_id, b, purpose, expected_rev, Some(merge_spec))
     }
 
     fn delete_inner(&mut self, hash: &str, expected_rev: Option<i64>) -> Res<()> {
@@ -902,29 +996,105 @@ impl Store {
                 .into());
             }
         }
-        // 在级联删除前收集受影响的复核决定，留痕至 review_history
-        let affected: Vec<(String, String, String, String)> = {
+        let affected_projects: Vec<String> = {
+            let mut q = tx
+                .prepare("SELECT DISTINCT project_id FROM project_batches WHERE batch_hash = ?1")?;
+            let rows = q.query_map([hash], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let affected_decs: Vec<(String, String, String, String, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT d.a, d.b, d.kind, d.reason
+                "SELECT d.project_id, d.a, d.b, d.kind, d.reason
                  FROM review_decisions d
                  WHERE d.a IN (SELECT id FROM obs WHERE batch=?1)
                     OR d.b IN (SELECT id FROM obs WHERE batch=?1)",
             )?;
-            let rows =
-                stmt.query_map([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let rows = stmt.query_map([hash], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
+
+        let now = now_utc_string();
+        for pid in &affected_projects {
+            // 1. 清除并失效引用了该批次的任务运行明细（严禁历史快照泄露已删数据）
+            invalidate_runs_for_batch_in_project(&tx, pid, hash, "输入已删除，无法重现")?;
+            clear_project_cache(&tx, pid)?;
+
+            // 2. 更新任务范围与失效锚点状态
+            let tasks: Vec<(String, Option<String>, String)> = {
+                let mut q = tx.prepare(
+                    "SELECT name, anchor, scope_batches_json FROM tasks WHERE project_id = ?1",
+                )?;
+                let rows = q.query_map([pid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for (tname, anchor, scope_json) in tasks {
+                let mut scope = decode_string_list_json(&scope_json);
+                scope.retain(|h| h != hash);
+                let new_scope_json = encode_string_list_json(&scope);
+                let anchor_in_batch = anchor.as_deref().is_some_and(|aid| {
+                    tx.query_row(
+                        "SELECT count(*) FROM obs WHERE id = ?1 AND batch = ?2",
+                        params![aid, hash],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                        > 0
+                });
+                if anchor_in_batch {
+                    tx.execute(
+                        "UPDATE tasks
+                         SET anchor_status = 'deleted',
+                             scope_batches_json = ?1,
+                             needs_refresh = 1,
+                             impact_note = '锚点所在本机批次已物理删除，输入已删除，锚点已失效',
+                             updated_at = ?2
+                         WHERE project_id = ?3 AND name = ?4",
+                        params![new_scope_json, now, pid, tname],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE tasks
+                         SET scope_batches_json = ?1,
+                             needs_refresh = 1,
+                             impact_note = '关联本机批次已物理删除，请重跑任务',
+                             updated_at = ?2
+                         WHERE project_id = ?3 AND name = ?4",
+                        params![new_scope_json, now, pid, tname],
+                    )?;
+                }
+            }
+        }
+
         if tx.execute("DELETE FROM batch WHERE hash=?", [hash])? != 1 {
             return Err("批次不存在".into());
         }
+        // 清理已无任何支持观察的孤立稳定事件
+        tx.execute(
+            "DELETE FROM stable_events
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM stable_event_obs so
+                 WHERE so.project_id = stable_events.project_id
+                   AND so.stable_event_id = stable_events.stable_event_id
+             )",
+            [],
+        )?;
+        // 物理删除底层批次后，逐个受影响项目裁剪已失效的画布节点/选中事件与任务派生账户缓存（绝不影响其他项目合法数据）
+        for pid in &affected_projects {
+            prune_derived_canvas_and_task_state_in_project(&tx, pid)?;
+        }
         tx.execute("DELETE FROM runs", [])?;
+
         let new_rev = bump_revision_checked(&tx, expected_rev)?;
-        let ts = now_utc_string();
-        for (a, b, kind, reason) in affected {
+        for pid in &affected_projects {
+            bump_project_revision(&tx, pid)?;
+        }
+        for (pid, a, b, kind, reason) in affected_decs {
             tx.execute(
-                "INSERT INTO review_history(revision,action,a,b,kind,reason,created_at)
-                 VALUES(?1,'batch_deleted',?2,?3,?4,?5,?6)",
-                params![new_rev, a, b, kind, reason, ts],
+                "INSERT INTO review_history(project_id,revision,action,a,b,kind,reason,created_at)
+                 VALUES(?1,?2,'batch_deleted',?3,?4,?5,?6,?7)",
+                params![pid, new_rev, a, b, kind, reason, now],
             )?;
         }
         tx.commit()?;
@@ -940,15 +1110,19 @@ impl Store {
     }
 
     pub fn rows(&self) -> Res<Vec<Row>> {
-        read_rows_from_conn(&self.0)
+        self.rows_in_project(DEFAULT_PROJECT_ID)
     }
 
-    pub fn quarantined(&self) -> Res<Vec<QuarantinedRow>> {
+    pub fn quarantined_in_project(&self, project_id: &str) -> Res<Vec<QuarantinedRow>> {
+        ensure_project_exists(&self.0, project_id)?;
         let mut q = self.0.prepare(
-            "SELECT id,sheet,line,col,code,raw_value,detail,owner,stamp,amount,raw_line
-             FROM quarantine ORDER BY batch,line,id",
+            "SELECT q.id,q.sheet,q.line,q.col,q.code,q.raw_value,q.detail,q.owner,q.stamp,q.amount,q.raw_line
+             FROM quarantine q
+             INNER JOIN project_batches pb ON pb.batch_hash = q.batch
+             WHERE pb.project_id = ?1
+             ORDER BY q.batch,q.line,q.id",
         )?;
-        let rows = q.query_map([], |r| {
+        let rows = q.query_map([project_id], |r| {
             Ok(QuarantinedRow {
                 id: r.get(0)?,
                 sheet: r.get(1)?,
@@ -966,28 +1140,54 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    pub fn quarantined(&self) -> Res<Vec<QuarantinedRow>> {
+        self.quarantined_in_project(DEFAULT_PROJECT_ID)
+    }
+
+    pub fn decisions_in_project(&self, project_id: &str) -> Res<Vec<Decision>> {
+        ensure_project_exists(&self.0, project_id)?;
+        read_decisions_for_project(&self.0, project_id)
+    }
+
     pub fn decisions(&self) -> Res<Vec<Decision>> {
-        read_decisions_from_conn(&self.0)
+        self.decisions_in_project(DEFAULT_PROJECT_ID)
+    }
+
+    pub fn candidates_in_project(&self, project_id: &str) -> Res<Vec<Candidate>> {
+        ensure_project_exists(&self.0, project_id)?;
+        let rows = read_rows_for_project(&self.0, project_id)?;
+        let decs = read_decisions_for_project(&self.0, project_id)?;
+        let id_ctx = read_identity_context_for_project(&self.0, project_id)?;
+        Ok(find_candidates_with_identity(
+            &rows,
+            &decs,
+            MatchConfig::default(),
+            &id_ctx,
+        ))
     }
 
     pub fn candidates(&self) -> Res<Vec<Candidate>> {
-        Ok(find_candidates(
-            &self.rows()?,
-            &self.decisions()?,
-            MatchConfig::default(),
-        ))
+        self.candidates_in_project(DEFAULT_PROJECT_ID)
+    }
+
+    pub fn view_in_project(&self, project_id: &str) -> Res<Vec<Event>> {
+        ensure_project_exists(&self.0, project_id)?;
+        let rows = read_rows_for_project(&self.0, project_id)?;
+        let decs = read_decisions_for_project(&self.0, project_id)?;
+        let id_ctx = read_identity_context_for_project(&self.0, project_id)?;
+        let mut events =
+            resolve_events_with_identity(&rows, &decs, MatchConfig::default(), &id_ctx);
+        attach_stable_event_ids(&self.0, project_id, &mut events)?;
+        Ok(events)
     }
 
     pub fn view(&self) -> Res<Vec<Event>> {
-        Ok(resolve_events(
-            &self.rows()?,
-            &self.decisions()?,
-            MatchConfig::default(),
-        ))
+        self.view_in_project(DEFAULT_PROJECT_ID)
     }
 
-    fn decide_inner(
+    fn decide_in_project_inner(
         &mut self,
+        project_id: &str,
         a: &str,
         b: &str,
         kind: ReviewKind,
@@ -997,6 +1197,7 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_project_exists(&tx, project_id)?;
         if let Some(exp) = expected_rev {
             let actual: i64 =
                 tx.query_row("SELECT revision FROM info LIMIT 1", [], |r| r.get(0))?;
@@ -1007,16 +1208,23 @@ impl Store {
                 .into());
             }
         }
-        let rows = read_rows_from_conn(&tx)?;
-        let existing = read_decisions_from_conn(&tx)?;
+        let rows = read_rows_for_project(&tx, project_id)?;
+        let existing = read_decisions_for_project(&tx, project_id)?;
+        let id_ctx = read_identity_context_for_project(&tx, project_id)?;
         let cfg = MatchConfig::default();
 
         let cand_kind = match kind {
-            ReviewKind::Confirmed => validate_confirm_decision(&rows, &existing, a, b, cfg)?,
+            ReviewKind::Confirmed => {
+                validate_confirm_decision_with_identity(&rows, &existing, a, b, cfg, &id_ctx)?
+            }
             ReviewKind::Distinct => {
-                let find = |s: &str| rows.iter().find(|r| r.id == s).ok_or("观察不存在");
+                let find = |s: &str| {
+                    rows.iter()
+                        .find(|r| r.id == s)
+                        .ok_or("观察不存在于当前项目的已引用批次中")
+                };
                 let (ra, rb) = (find(a)?, find(b)?);
-                let Some((ck, _)) = classify_pair(ra, rb, cfg) else {
+                let Some((ck, _)) = classify_pair_with_identity(ra, rb, cfg, &id_ctx) else {
                     return Err("不符合镜像或同方重报候选条件".into());
                 };
                 ck
@@ -1027,35 +1235,45 @@ impl Store {
         let reason = reason.trim();
 
         tx.execute(
-            "INSERT OR REPLACE INTO review_decisions(a,b,kind,reason) VALUES(?1,?2,?3,?4)",
-            params![ka, kb, kind.as_str(), reason],
+            "INSERT OR REPLACE INTO review_decisions(project_id,a,b,kind,reason) VALUES(?1,?2,?3,?4,?5)",
+            params![project_id, ka, kb, kind.as_str(), reason],
         )?;
 
-        if kind == ReviewKind::Confirmed && cand_kind == CandidateKind::TwoSidedMirror {
-            // 仅在旧 pairs 表无端点冲突时同步写入，避免 3/4 证据多连边触发 pairs UNIQUE 冲突
-            let pairs_busy: i64 = tx.query_row(
-                "SELECT count(*) FROM pairs WHERE a IN (?1,?2) OR b IN (?1,?2)",
-                params![ka, kb],
-                |r| r.get(0),
-            )?;
-            if pairs_busy == 0 {
+        if project_id == DEFAULT_PROJECT_ID {
+            if kind == ReviewKind::Confirmed && cand_kind == CandidateKind::TwoSidedMirror {
+                let pairs_busy: i64 = tx.query_row(
+                    "SELECT count(*) FROM pairs WHERE a IN (?1,?2) OR b IN (?1,?2)",
+                    params![ka, kb],
+                    |r| r.get(0),
+                )?;
+                if pairs_busy == 0 {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO pairs(a,b) VALUES(?1,?2)",
+                        params![ka, kb],
+                    )?;
+                }
+            } else {
                 tx.execute(
-                    "INSERT OR IGNORE INTO pairs(a,b) VALUES(?1,?2)",
+                    "DELETE FROM pairs WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1)",
                     params![ka, kb],
                 )?;
             }
-        } else {
-            tx.execute(
-                "DELETE FROM pairs WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1)",
-                params![ka, kb],
-            )?;
         }
 
+        clear_project_cache(&tx, project_id)?;
+        mark_project_tasks_needs_refresh(
+            &tx,
+            project_id,
+            None,
+            "复核决定已变更，请重跑任务查看最新差异",
+        )?;
         let new_rev = bump_revision_checked(&tx, expected_rev)?;
+        bump_project_revision(&tx, project_id)?;
         tx.execute(
-            "INSERT INTO review_history(revision,action,a,b,kind,reason,created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            "INSERT INTO review_history(project_id,revision,action,a,b,kind,reason,created_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
+                project_id,
                 new_rev,
                 kind.as_str(),
                 ka,
@@ -1069,8 +1287,20 @@ impl Store {
         Ok(())
     }
 
+    pub fn decide_in_project(
+        &mut self,
+        project_id: &str,
+        a: &str,
+        b: &str,
+        kind: ReviewKind,
+        reason: &str,
+        expected_rev: Option<i64>,
+    ) -> Res<()> {
+        self.decide_in_project_inner(project_id, a, b, kind, reason, expected_rev)
+    }
+
     pub fn decide(&mut self, a: &str, b: &str, kind: ReviewKind, reason: &str) -> Res<()> {
-        self.decide_inner(a, b, kind, reason, None)
+        self.decide_in_project_inner(DEFAULT_PROJECT_ID, a, b, kind, reason, None)
     }
 
     pub fn decide_if_revision(
@@ -1081,14 +1311,21 @@ impl Store {
         reason: &str,
         expected_rev: i64,
     ) -> Res<()> {
-        self.decide_inner(a, b, kind, reason, Some(expected_rev))
+        self.decide_in_project_inner(DEFAULT_PROJECT_ID, a, b, kind, reason, Some(expected_rev))
     }
 
-    fn undo_decision_inner(&mut self, a: &str, b: &str, expected_rev: Option<i64>) -> Res<()> {
+    fn undo_decision_in_project_inner(
+        &mut self,
+        project_id: &str,
+        a: &str,
+        b: &str,
+        expected_rev: Option<i64>,
+    ) -> Res<()> {
         let (ka, kb) = pair_key(a, b);
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_project_exists(&tx, project_id)?;
         if let Some(exp) = expected_rev {
             let actual: i64 =
                 tx.query_row("SELECT revision FROM info LIMIT 1", [], |r| r.get(0))?;
@@ -1102,9 +1339,9 @@ impl Store {
         let prev: Option<(String, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT kind, reason FROM review_decisions
-                 WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1) LIMIT 1",
+                 WHERE project_id=?1 AND ((a=?2 AND b=?3) OR (a=?3 AND b=?2)) LIMIT 1",
             )?;
-            let mut rows = stmt.query(params![ka, kb])?;
+            let mut rows = stmt.query(params![project_id, ka, kb])?;
             if let Some(r) = rows.next()? {
                 Some((r.get(0)?, r.get(1)?))
             } else {
@@ -1112,33 +1349,64 @@ impl Store {
             }
         };
         let n1 = tx.execute(
-            "DELETE FROM review_decisions WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1)",
-            params![ka, kb],
+            "DELETE FROM review_decisions
+             WHERE project_id=?1 AND ((a=?2 AND b=?3) OR (a=?3 AND b=?2))",
+            params![project_id, ka, kb],
         )?;
-        let n2 = tx.execute(
-            "DELETE FROM pairs WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1)",
-            params![ka, kb],
-        )?;
+        let n2 = if project_id == DEFAULT_PROJECT_ID {
+            tx.execute(
+                "DELETE FROM pairs WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1)",
+                params![ka, kb],
+            )?
+        } else {
+            0
+        };
         if n1 == 0 && n2 == 0 {
             return Err("没有这条复核决定".into());
         }
+        clear_project_cache(&tx, project_id)?;
+        mark_project_tasks_needs_refresh(
+            &tx,
+            project_id,
+            None,
+            "已撤销复核决定，请重跑任务刷新结果",
+        )?;
         let new_rev = bump_revision_checked(&tx, expected_rev)?;
+        bump_project_revision(&tx, project_id)?;
         let (prev_kind, prev_reason) = prev.unwrap_or_else(|| ("confirmed".into(), String::new()));
         tx.execute(
-            "INSERT INTO review_history(revision,action,a,b,kind,reason,created_at)
-             VALUES(?1,'undo',?2,?3,?4,?5,?6)",
-            params![new_rev, ka, kb, prev_kind, prev_reason, now_utc_string()],
+            "INSERT INTO review_history(project_id,revision,action,a,b,kind,reason,created_at)
+             VALUES(?1,?2,'undo',?3,?4,?5,?6,?7)",
+            params![
+                project_id,
+                new_rev,
+                ka,
+                kb,
+                prev_kind,
+                prev_reason,
+                now_utc_string()
+            ],
         )?;
         tx.commit()?;
         Ok(())
     }
 
+    pub fn undo_decision_in_project(
+        &mut self,
+        project_id: &str,
+        a: &str,
+        b: &str,
+        expected_rev: Option<i64>,
+    ) -> Res<()> {
+        self.undo_decision_in_project_inner(project_id, a, b, expected_rev)
+    }
+
     pub fn undo_decision(&mut self, a: &str, b: &str) -> Res<()> {
-        self.undo_decision_inner(a, b, None)
+        self.undo_decision_in_project_inner(DEFAULT_PROJECT_ID, a, b, None)
     }
 
     pub fn undo_decision_if_revision(&mut self, a: &str, b: &str, expected_rev: i64) -> Res<()> {
-        self.undo_decision_inner(a, b, Some(expected_rev))
+        self.undo_decision_in_project_inner(DEFAULT_PROJECT_ID, a, b, Some(expected_rev))
     }
 
     pub fn link(&mut self, a: &str, b: &str) -> Res<()> {
@@ -1150,30 +1418,39 @@ impl Store {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let prevs: Vec<(String, String, String, String)> = {
-            let mut stmt =
-                tx.prepare("SELECT a, b, kind, reason FROM review_decisions WHERE a=?1 OR b=?1")?;
-            let rows = stmt.query_map([a], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            let mut stmt = tx.prepare(
+                "SELECT a, b, kind, reason FROM review_decisions
+                 WHERE project_id=?1 AND (a=?2 OR b=?2)",
+            )?;
+            let rows = stmt.query_map(params![DEFAULT_PROJECT_ID, a], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let n1 = tx.execute("DELETE FROM pairs WHERE a=?1 OR b=?1", [a])?;
-        let n2 = tx.execute("DELETE FROM review_decisions WHERE a=?1 OR b=?1", [a])?;
+        let n2 = tx.execute(
+            "DELETE FROM review_decisions WHERE project_id=?1 AND (a=?2 OR b=?2)",
+            params![DEFAULT_PROJECT_ID, a],
+        )?;
         if n1 == 0 && n2 == 0 {
             return Err("没有这条配对或复核决定".into());
         }
+        clear_project_cache(&tx, DEFAULT_PROJECT_ID)?;
         let new_rev = bump_revision_checked(&tx, None)?;
+        bump_project_revision(&tx, DEFAULT_PROJECT_ID)?;
         let ts = now_utc_string();
         if prevs.is_empty() {
             tx.execute(
-                "INSERT INTO review_history(revision,action,a,b,kind,reason,created_at)
-                 VALUES(?1,'unlink',?2,'','confirmed','',?3)",
-                params![new_rev, a, ts],
+                "INSERT INTO review_history(project_id,revision,action,a,b,kind,reason,created_at)
+                 VALUES(?1,?2,'unlink',?3,'','confirmed','',?4)",
+                params![DEFAULT_PROJECT_ID, new_rev, a, ts],
             )?;
         } else {
             for (ra, rb, kind, reason) in prevs {
                 tx.execute(
-                    "INSERT INTO review_history(revision,action,a,b,kind,reason,created_at)
-                     VALUES(?1,'unlink',?2,?3,?4,?5,?6)",
-                    params![new_rev, ra, rb, kind, reason, ts],
+                    "INSERT INTO review_history(project_id,revision,action,a,b,kind,reason,created_at)
+                     VALUES(?1,?2,'unlink',?3,?4,?5,?6,?7)",
+                    params![DEFAULT_PROJECT_ID, new_rev, ra, rb, kind, reason, ts],
                 )?;
             }
         }
@@ -1181,19 +1458,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn task(&self, name: &str, anchor: &str, hops: u32) -> Res<()> {
-        if !(1..=8).contains(&hops) {
-            return Err("跳数应为1到8".into());
-        }
-        self.0.execute(
-            "INSERT INTO tasks VALUES(?,?,?)",
-            params![name, anchor, hops],
-        )?;
+    pub fn task(&mut self, name: &str, anchor: &str, hops: u32) -> Res<()> {
+        let _ = self.save_task_in_project(DEFAULT_PROJECT_ID, name, anchor, hops, None, None)?;
         Ok(())
     }
 
-    /// 跨进程原子修订校验保存任务：在 `BEGIN IMMEDIATE` 写事务内校验修订号并用
-    /// `INSERT INTO tasks ... SELECT ... FROM info WHERE revision = ?expected` 条件写入，旧修订严格拒写。
     pub fn task_if_revision(
         &mut self,
         name: &str,
@@ -1201,27 +1470,14 @@ impl Store {
         hops: u32,
         expected_rev: i64,
     ) -> Res<()> {
-        if !(1..=8).contains(&hops) {
-            return Err("跳数应为1到8".into());
-        }
-        let tx = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let actual: i64 = tx.query_row("SELECT revision FROM info LIMIT 1", [], |r| r.get(0))?;
-        if actual != expected_rev {
-            return Err(format!(
-                "跨进程修订冲突：预期修订 {expected_rev}，当前修订 {actual}，未保存任务"
-            )
-            .into());
-        }
-        let changed = tx.execute(
-            "INSERT INTO tasks(name,anchor,hops) SELECT ?1,?2,?3 FROM info WHERE revision=?4",
-            params![name, anchor, hops, expected_rev],
+        let _ = self.save_task_in_project(
+            DEFAULT_PROJECT_ID,
+            name,
+            anchor,
+            hops,
+            None,
+            Some(expected_rev),
         )?;
-        if changed != 1 {
-            return Err("跨进程修订冲突，未保存任务".into());
-        }
-        tx.commit()?;
         Ok(())
     }
 
@@ -1229,54 +1485,13 @@ impl Store {
         self.run_if_revision(name, None)
     }
 
-    /// 跨进程原子修订校验运行任务：在单一快照事务中读取任务、修订号、观察与复核决定，
-    /// 再在 `BEGIN IMMEDIATE` 写事务中以 `WHERE revision = ?rev` 原子写入运行摘要。
     pub fn run_if_revision(
         &mut self,
         name: &str,
         expected_rev: Option<i64>,
     ) -> Res<(Vec<Event>, Option<i64>)> {
-        let (id, hops, rev, prev, rows, decisions) = {
-            let tx = self.0.transaction()?;
-            let (id, hops, rev): (Option<String>, usize, i64) = tx.query_row(
-                "SELECT anchor,hops,revision FROM tasks,info WHERE name=?",
-                [name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            if let Some(exp) = expected_rev {
-                if rev != exp {
-                    return Err(
-                        format!("跨进程修订冲突：预期修订 {exp}，当前修订 {rev}，请重跑").into(),
-                    );
-                }
-            }
-            let id = id.ok_or("锚点已删除")?;
-            let prev = tx.query_row(
-                "SELECT max(revision) FROM runs WHERE name=? AND revision<?",
-                params![name, rev],
-                |r| r.get::<_, Option<i64>>(0),
-            )?;
-            let rows = read_rows_from_conn(&tx)?;
-            let decisions = read_decisions_from_conn(&tx)?;
-            tx.commit()?;
-            (id, hops, rev, prev, rows, decisions)
-        };
-
-        let events = resolve_events(&rows, &decisions, MatchConfig::default());
-        let results = forward(&events, &id, hops)?;
-
-        let tx_w = self
-            .0
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx_w.execute(
-            "INSERT OR REPLACE INTO runs SELECT ?1,revision,?2 FROM info WHERE revision=?3",
-            params![name, results.len(), rev],
-        )?;
-        if changed == 0 {
-            return Err("修订已变，重跑".into());
-        }
-        tx_w.commit()?;
-        Ok((results, prev))
+        let res = self.run_task_in_project(DEFAULT_PROJECT_ID, name, expected_rev)?;
+        Ok((res.events, res.prev_revision))
     }
 }
 

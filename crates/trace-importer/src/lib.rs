@@ -32,7 +32,10 @@ pub use rules::{
     BUILTIN_LEDGER_TOML,
 };
 pub use schema::{AmountUnit, FieldRole, RuleTier, RULES_VERSION};
-pub use structure::{ExcludedRow, ExtractedMeta, MetaItem, SheetRole, SheetSummary};
+pub use structure::{
+    mask_id_number, mask_phone, ExcludedRow, ExtractedMeta, MetaItem, SensitiveValue, SheetRole,
+    SheetSummary,
+};
 
 use std::path::Path;
 

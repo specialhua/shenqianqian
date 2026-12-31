@@ -389,10 +389,14 @@ impl WorkerEngine {
             }
         }
         if let Some(expected_rev) = expected_revision {
-            if expected_rev != self.revision {
+            let live_rev = self
+                .store
+                .as_ref()
+                .and_then(|db| db.revision().ok())
+                .unwrap_or(self.revision);
+            if expected_rev != live_rev {
                 return Err(format!(
-                    "数据修订已更新（请求修订 {expected_rev}，当前修订 {}），请重新核对后再提交",
-                    self.revision
+                    "数据修订已更新（请求修订 {expected_rev}，当前修订 {live_rev}），请重新核对后再提交"
                 ));
             }
         }
@@ -568,6 +572,10 @@ impl WorkerEngine {
                     }
                     Ok(_) => false,
                     Err(err) => {
+                        // 外部规则目录配置错误必须立即显式报错，严禁吞错回退
+                        if err.contains("SHENQIANQIAN_RULES_DIR") {
+                            return Err(err);
+                        }
                         // 对于非标准扩展名（.xls / .csv）直接返回 importer 的结构化错误；
                         // 对于 .xlsx 交回 inspect 以便输出标准全批暂缓报告。
                         let ext = path
@@ -589,7 +597,7 @@ impl WorkerEngine {
                             .store
                             .as_ref()
                             .ok_or("当前尚未打开任何工作库")?
-                            .has_batch(&batch.hash)
+                            .has_batch_for(&batch)
                             .map_err(|e| e.to_string())?;
                         let summary = batch.summary.clone();
                         let message = summary.format_preview_with_issues(dup, &batch.issues);
@@ -648,6 +656,10 @@ impl WorkerEngine {
                     staged_map.plan.owner_name = owner_name.trim().to_owned();
                     staged_map.plan.owner_cards = owner_cards.trim().to_owned();
                     staged_map.plan.reverse_order = reverse_order;
+                    staged_map.plan.confirm_multi_card_merge =
+                        !staged_map.analysis.requires_multi_card_confirmation
+                            || (!staged_map.plan.owner_account.is_empty()
+                                && !staged_map.plan.owner_cards.is_empty());
                     staged_map.plan.column_overrides =
                         parse_override_spec(&override_spec, staged_map.analysis.headers.len())?;
                 }
@@ -697,6 +709,10 @@ impl WorkerEngine {
                 staged_map.plan.owner_name = owner_name.trim().to_owned();
                 staged_map.plan.owner_cards = owner_cards.trim().to_owned();
                 staged_map.plan.reverse_order = reverse_order;
+                staged_map.plan.confirm_multi_card_merge =
+                    !staged_map.analysis.requires_multi_card_confirmation
+                        || (!staged_map.plan.owner_account.is_empty()
+                            && !staged_map.plan.owner_cards.is_empty());
                 staged_map.plan.column_overrides =
                     parse_override_spec(&override_spec, staged_map.analysis.headers.len())?;
                 let std_wb = materialize(&staged_map.analysis, &staged_map.plan)?;
@@ -707,7 +723,7 @@ impl WorkerEngine {
                             .store
                             .as_ref()
                             .ok_or("当前尚未打开任何工作库")?
-                            .has_batch(&batch.hash)
+                            .has_batch_for(&batch)
                             .map_err(|e| e.to_string())?;
                         let summary = batch.summary.clone();
                         let mut message = summary.format_preview_with_issues(dup, &batch.issues);
@@ -756,6 +772,10 @@ impl WorkerEngine {
                 staged_map.plan.owner_name = owner_name.trim().to_owned();
                 staged_map.plan.owner_cards = owner_cards.trim().to_owned();
                 staged_map.plan.reverse_order = reverse_order;
+                staged_map.plan.confirm_multi_card_merge =
+                    !staged_map.analysis.requires_multi_card_confirmation
+                        || (!staged_map.plan.owner_account.is_empty()
+                            && !staged_map.plan.owner_cards.is_empty());
                 staged_map.plan.column_overrides =
                     parse_override_spec(&override_spec, staged_map.analysis.headers.len())?;
                 let std_wb = materialize(&staged_map.analysis, &staged_map.plan)?;
@@ -778,12 +798,12 @@ impl WorkerEngine {
                     return Err("预检状态已过期，请重新点击「预览导入」后再确认写入".into());
                 }
                 self.staged_mapping = None;
-                let added = self
-                    .store
-                    .as_mut()
-                    .ok_or("当前尚未打开任何工作库")?
-                    .add(&staged.batch)
-                    .map_err(|e| e.to_string())?;
+                let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
+                let added = match expected_revision {
+                    Some(exp) => db.add_if_revision(&staged.batch, exp),
+                    None => db.add(&staged.batch),
+                }
+                .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
                 let mut message = if added {
                     format!(
@@ -841,11 +861,12 @@ impl WorkerEngine {
                 (|| -> Result<ResponseBody, String> {
                     self.check_context(exp_db, expected_revision)?;
                     self.staged = None;
-                    self.store
-                        .as_mut()
-                        .ok_or("当前尚未打开任何工作库")?
-                        .decide(&a, &b, kind, &reason)
-                        .map_err(|e| e.to_string())?;
+                    let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
+                    match expected_revision {
+                        Some(exp) => db.decide_if_revision(&a, &b, kind, &reason, exp),
+                        None => db.decide(&a, &b, kind, &reason),
+                    }
+                    .map_err(|e| e.to_string())?;
                     let snapshot = self.snapshot()?;
                     let verb = match kind {
                         ReviewKind::Confirmed => "已确认为同一笔",
@@ -872,11 +893,12 @@ impl WorkerEngine {
             Command::UndoDecision { a, b } => (|| -> Result<ResponseBody, String> {
                 self.check_context(exp_db, expected_revision)?;
                 self.staged = None;
-                self.store
-                    .as_mut()
-                    .ok_or("当前尚未打开任何工作库")?
-                    .undo_decision(&a, &b)
-                    .map_err(|e| e.to_string())?;
+                let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
+                match expected_revision {
+                    Some(exp) => db.undo_decision_if_revision(&a, &b, exp),
+                    None => db.undo_decision(&a, &b),
+                }
+                .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
                 let message = format!(
                     "已撤销复核决定（修订号 {}），相关候选已恢复未决状态。\n\n{}",
@@ -914,7 +936,11 @@ impl WorkerEngine {
                     return Err("请填写或自动填入锚点行 ID（格式：批次摘要:物理行号）".into());
                 }
                 let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
-                db.task(&name, &anchor, hops).map_err(|e| e.to_string())?;
+                match expected_revision {
+                    Some(exp) => db.task_if_revision(&name, &anchor, hops, exp),
+                    None => db.task(&name, &anchor, hops),
+                }
+                .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
                 Ok(ResponseBody::Updated {
                     snapshot,
@@ -931,7 +957,9 @@ impl WorkerEngine {
                     return Err("请输入要运行的任务名称".into());
                 }
                 let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
-                let (task_events, prev) = db.run(&name).map_err(|e| e.to_string())?;
+                let (task_events, prev) = db
+                    .run_if_revision(&name, expected_revision)
+                    .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
                 let message = format!("前次修订 {prev:?} · 时序候选\n{}", report(&task_events));
                 Ok(ResponseBody::Updated {
@@ -945,7 +973,11 @@ impl WorkerEngine {
                 self.check_context(exp_db, expected_revision)?;
                 self.staged = None;
                 let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
-                db.delete(&hash).map_err(|e| e.to_string())?;
+                match expected_revision {
+                    Some(exp) => db.delete_if_revision(&hash, exp),
+                    None => db.delete(&hash),
+                }
+                .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
                 let rev = snapshot.revision;
                 let body = if snapshot.events.is_empty() {
@@ -1709,6 +1741,258 @@ mod tests {
         };
         assert_eq!(snapshot.row_count, 2);
         assert_eq!(snapshot.batches.len(), 1);
+
+        // 5. P2.6 ⑤ 防转换重入重复：再次预览刚刚导出的标准 XLSX，worker 必须识别为已存在（duplicate_in_db = true），提交不重复入库
+        let re_prev = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::PreviewImport {
+                path: export_path.clone(),
+            },
+        );
+        let ResponseBody::ImportPreviewed {
+            preview_seq: re_seq,
+            duplicate_in_db,
+            ..
+        } = re_prev.result.unwrap()
+        else {
+            panic!("expected ImportPreviewed on converted standard xlsx");
+        };
+        assert!(
+            duplicate_in_db,
+            "原表已入库时，转换导出的标准 XLSX 重入必须识别为重复"
+        );
+        let rev_before = guard.active_revision;
+        let re_commit = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::CommitImport {
+                preview_seq: re_seq,
+            },
+        );
+        let ResponseBody::Updated { snapshot, .. } = re_commit.result.unwrap() else {
+            panic!("expected Updated");
+        };
+        assert_eq!(snapshot.row_count, 2);
+        assert_eq!(snapshot.revision, rev_before);
+
+        // 6. P2.6 ⑥ 跨进程修订原子校验：外部连接先删批推进修订号后，worker 持旧修订号发起 SaveTask 与删批均必须报错拒写
+        let batch_hash = snapshot.batches[0].hash.clone();
+        let anchor_id = snapshot.rows[0].id.clone();
+        {
+            let mut ext_db = Store::open_existing(db_path.to_str().unwrap(), "p25-secret").unwrap();
+            ext_db.delete(&batch_hash).unwrap();
+        }
+        let stale_save_task = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::SaveTask {
+                name: "stale_task".into(),
+                anchor: anchor_id,
+                hops: 2,
+            },
+        );
+        assert!(
+            stale_save_task.result.is_err(),
+            "跨进程修订已变时 worker 持旧修订号 SaveTask 必须拒写"
+        );
+        let stale_del = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::DeleteBatch { hash: batch_hash },
+        );
+        assert!(
+            stale_del.result.is_err(),
+            "跨进程修订已变时 worker 持旧修订号写操作必须被拒绝"
+        );
+
+        handle.shutdown();
+        let _ = std::fs::remove_file(&csv_path);
+        let _ = std::fs::remove_file(&export_path);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn p26_worker_multicard_blocks_prefill_bypass_until_explicit_card_confirmation() {
+        let csv_path = std::env::temp_dir().join(format!(
+            "sqq-p26-worker-multicard-{}.csv",
+            std::process::id()
+        ));
+        let export_path = std::env::temp_dir().join(format!(
+            "sqq-p26-worker-multicard-{}.standard.xlsx",
+            std::process::id()
+        ));
+        let db_path = temp_db("p26-multicard");
+        let csv = "\
+本方账号,110000000000001234,本方户名,多卡测试户\n\
+交易日期,交易卡号,借贷方向,交易金额,账户余额,对方账号,摘要\n\
+2025-06-01,6228000000000001111,贷,15000.00,15000.00,ACCT-F,入账\n\
+2025-06-02,6228000000000002222,借,5000.00,10000.00,ACCT-B,支出\n\
+2025-06-21,,贷,12.34,10012.34,,结息\n";
+        std::fs::write(&csv_path, csv).unwrap();
+
+        let (mut handle, rx, mut guard) = spawn_sync();
+        call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::CreateEncryptedDb {
+                path: db_path.clone(),
+                key: "p26-secret".into(),
+            },
+        )
+        .result
+        .unwrap();
+
+        // 1. 预览多卡原始 CSV：主账号可预填，但未确认多卡默认关联卡输入必须为空，并在报告中展示候选卡号
+        let analyzed = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::PreviewImport {
+                path: csv_path.clone(),
+            },
+        );
+        let ResponseBody::RawMappingAnalyzed {
+            mapping_seq,
+            owner_account,
+            owner_name,
+            owner_cards,
+            reverse_order,
+            message,
+            ..
+        } = analyzed.result.unwrap()
+        else {
+            panic!("expected RawMappingAnalyzed");
+        };
+        assert_eq!(owner_account, "110000000000001234");
+        assert!(
+            owner_cards.is_empty(),
+            "多卡默认关联卡输入必须清空，防止预填直接绕过确认"
+        );
+        assert!(message.contains("6228000000000001111"));
+        assert!(message.contains("6228000000000002222"));
+
+        // 2. 直接拿默认预填点「按映射预检」与「存标准表」，均必须被 UNCONFIRMED_MULTI_CARD 阻断
+        let prefill_confirm = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::ConfirmRawMapping {
+                mapping_seq,
+                owner_account: owner_account.clone(),
+                owner_name: owner_name.clone(),
+                owner_cards: owner_cards.clone(),
+                reverse_order,
+                override_spec: String::new(),
+            },
+        );
+        assert!(
+            prefill_confirm
+                .result
+                .unwrap_err()
+                .contains("UNCONFIRMED_MULTI_CARD"),
+            "未显式填入多卡时按映射预检必须阻断"
+        );
+
+        let prefill_export = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::ExportStandardXlsx {
+                mapping_seq,
+                out_path: export_path.clone(),
+                owner_account: owner_account.clone(),
+                owner_name: owner_name.clone(),
+                owner_cards: owner_cards.clone(),
+                reverse_order,
+                override_spec: String::new(),
+            },
+        );
+        assert!(
+            prefill_export
+                .result
+                .unwrap_err()
+                .contains("UNCONFIRMED_MULTI_CARD"),
+            "未显式填入多卡时存标准表必须阻断"
+        );
+        assert!(!export_path.exists());
+
+        // 3. 仅填其中 1 张卡仍必须被 UNCONFIRMED_MULTI_CARD 阻断
+        let partial_confirm = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::ConfirmRawMapping {
+                mapping_seq,
+                owner_account: owner_account.clone(),
+                owner_name: owner_name.clone(),
+                owner_cards: "6228000000000001111".into(),
+                reverse_order,
+                override_spec: String::new(),
+            },
+        );
+        assert!(partial_confirm
+            .result
+            .unwrap_err()
+            .contains("UNCONFIRMED_MULTI_CARD"));
+
+        // 4. 审计人员显式填入全部确认关联卡号后，「存标准表」「按映射预检」「确认写入」全部通过
+        let explicit_cards = "6228000000000001111, 6228000000000002222".to_owned();
+        let exp_ok = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::ExportStandardXlsx {
+                mapping_seq,
+                out_path: export_path.clone(),
+                owner_account: owner_account.clone(),
+                owner_name: owner_name.clone(),
+                owner_cards: explicit_cards.clone(),
+                reverse_order,
+                override_spec: String::new(),
+            },
+        );
+        assert!(exp_ok.result.is_ok());
+        assert!(export_path.exists());
+
+        let preview_ok = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::ConfirmRawMapping {
+                mapping_seq,
+                owner_account,
+                owner_name,
+                owner_cards: explicit_cards,
+                reverse_order,
+                override_spec: String::new(),
+            },
+        );
+        let ResponseBody::ImportPreviewed {
+            preview_seq,
+            summary,
+            ..
+        } = preview_ok.result.unwrap()
+        else {
+            panic!("expected ImportPreviewed after explicit multi-card confirmation");
+        };
+        assert_eq!(summary.row_count, 3);
+
+        let committed = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::CommitImport { preview_seq },
+        );
+        let ResponseBody::Updated { snapshot, .. } = committed.result.unwrap() else {
+            panic!("expected Updated");
+        };
+        assert_eq!(snapshot.row_count, 3);
 
         handle.shutdown();
         let _ = std::fs::remove_file(&csv_path);

@@ -218,10 +218,34 @@ fn blank_card_interest_rows_and_red_ink_reversals_pass_balance_proof() {
     let analysis = analyze_file(&p, None).unwrap();
     assert_eq!(analysis.distinct_self_cards.len(), 2);
     assert_eq!(analysis.blank_self_card_rows, 1);
-    let plan = analysis.default_plan();
+    assert!(analysis.requires_multi_card_confirmation);
+    let mut plan = analysis.default_plan();
+    assert!(!plan.confirm_multi_card_merge);
+    assert!(
+        plan.owner_cards.is_empty(),
+        "未确认多卡默认关联卡输入必须清空，仅在报告中显示候选"
+    );
     let report = analysis.format_report(&plan);
     assert!(report.contains("无卡/空卡号流水：1 行"));
+    assert!(report.contains("多卡合账待确认"));
+    assert!(report.contains("6228000000000001111"));
+    assert!(report.contains("6228000000000002222"));
 
+    // P2.6 ② 红线反例：多卡未获人工确认前，严禁自动合账（必须全批阻断 UNCONFIRMED_MULTI_CARD 且禁止导出）
+    let sw_unconfirmed = materialize(&analysis, &plan).unwrap();
+    match inspect_standard_workbook(&sw_unconfirmed) {
+        ImportOutcome::Held { issues, .. } => {
+            assert!(issues.iter().any(|i| i.code == "UNCONFIRMED_MULTI_CARD"));
+        }
+        ImportOutcome::Ready(_) => panic!("未确认多卡绝不可自动合账"),
+    }
+    assert!(sw_unconfirmed
+        .export_standard_xlsx(&tmp_path("unconfirmed-multi.xlsx"))
+        .is_err());
+
+    // 审计人员核对候选并显式填入全部关联卡号、确认多卡归属同一主账号后，余额链与冲正、无卡结息均通过
+    plan.owner_cards = "6228000000000001111, 6228000000000002222".into();
+    plan.confirm_multi_card_merge = true;
     let std_wb = materialize(&analysis, &plan).unwrap();
     let ImportOutcome::Ready(batch) = inspect_standard_workbook(&std_wb) else {
         panic!(
@@ -295,9 +319,49 @@ fn same_day_interest_interleaving_reconciles_by_balance_chain_and_catches_real_b
     assert_eq!(batch.rows[2].after, Some(4_813_946));
     assert!(batch.rows[2].note.contains("卡号=(无卡/主账户)"));
     assert_eq!(batch.rows[3].after, Some(4_800_000));
-    // 保留各自原始物理行号
+    // 保留各自原始物理行号与原序/时间/账面序分离
     assert!(batch.rows[1].evidence.contains("CSV!5"));
     assert!(batch.rows[2].evidence.contains("CSV!4"));
+    assert_eq!(
+        batch.rows.iter().map(|r| r.orig_seq).collect::<Vec<_>>(),
+        vec![1, 3, 2, 4]
+    );
+    assert_eq!(
+        batch.rows.iter().map(|r| r.ledger_seq).collect::<Vec<_>>(),
+        vec![Some(1), Some(2), Some(3), Some(4)]
+    );
+
+    // P2.6 ③ 核心回归：将 27.43 结息乱序样例导出为标准合同 XLSX 后用 inspect() 重读，
+    // 与内存直检走同一套质检与余额链引擎，绝不再错报 27.43 的 ORDER_ANOMALY 或 BALANCE_BREAK！
+    let exported = tmp_path("same-day-interest-interleave.standard.xlsx");
+    std_wb.export_standard_xlsx(&exported).unwrap();
+    let ImportOutcome::Ready(re_batch) = inspect(&exported, false) else {
+        panic!("结息样例导出标准 XLSX 重读必须通过，不能再错报 27.43");
+    };
+    assert_eq!(re_batch.rows.len(), 4);
+    assert_eq!(re_batch.summary.reconciled_days.len(), 1);
+    assert_eq!(
+        re_batch.rows.iter().map(|r| r.after).collect::<Vec<_>>(),
+        vec![
+            Some(5_311_203),
+            Some(4_811_203),
+            Some(4_813_946),
+            Some(4_800_000)
+        ]
+    );
+    assert_eq!(
+        re_batch.rows.iter().map(|r| r.orig_seq).collect::<Vec<_>>(),
+        vec![1, 3, 2, 4]
+    );
+    assert_eq!(
+        re_batch
+            .rows
+            .iter()
+            .map(|r| r.ledger_seq)
+            .collect::<Vec<_>>(),
+        vec![Some(1), Some(2), Some(3), Some(4)]
+    );
+    let _ = std::fs::remove_file(&exported);
 
     // 反例：若同日内余额确实差 1 分钱（48112.02），绝不能闭环放行，必须全批暂缓
     let csv_broken = csv.replace("48112.03", "48112.02");

@@ -1,8 +1,31 @@
 //! All amounts are CNY fen (or minor units of `currency`). Observations survive a two-sided
 //! or same-side duplicate resolution. Never auto-merge ambiguous candidates by file order.
+//!
+//! P2.6 增强：
+//! - 同方重报（Layer 1）与双方镜像（Layer 2）分层，单笔事件支持 1/2/3/4+ 条证据，
+//!   同时以 `(owner, batch_id)` 互斥严守“同批真实双笔绝不压缩”红线；
+//! - 候选桶按 `(币种, 付款方, 收款方, 金额)` 分桶并在桶内按日期滑窗扫描；
+//! - `forward` 按 `src` 建立日期有序索引并用二分定位，消除 O(E^2) 全表扫描；
+//! - `Row` 明确区分原序 (`orig_seq`)、时间 (`stamp`)、账面序 (`ledger_seq`) 与结构化来源/卡号/参考号/扩展字段 (`meta`)。
 
 use petgraph::graphmap::DiGraphMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowMeta {
+    pub source_id: String,
+    pub orig_sheet: String,
+    pub orig_row: Option<i64>,
+    pub orig_page: String,
+    pub page_seq: String,
+    pub verify_status: String,
+    pub self_card: String,
+    pub counter_name: String,
+    pub counter_bank: String,
+    pub bank_ref: String,
+    pub summary: String,
+    pub extra_fields: BTreeMap<String, String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
@@ -14,6 +37,12 @@ pub struct Row {
     pub stamp: String,
     pub amount: i64,
     pub after: Option<i64>,
+    /// 原表/原文件中的顺序编号（1-based），绝不因余额链重排而丢失。
+    pub orig_seq: i64,
+    /// 经余额链唯一闭环或顺序校验确认的账面入账序（1-based）；未闭环/存在隔离断口时为 None。
+    pub ledger_seq: Option<i64>,
+    /// 结构化来源、卡号、参考号与扩展线索字段。
+    pub meta: RowMeta,
     pub evidence: String,
     pub note: String,
 }
@@ -22,6 +51,132 @@ impl Row {
     pub fn batch_id(&self) -> &str {
         self.id.split_once(':').map(|(b, _)| b).unwrap_or(&self.id)
     }
+}
+
+/// 零依赖、确定性的 `BTreeMap<String, String>` JSON 对象编码器（用于 SQLite 结构化扩展字段存储）。
+pub fn encode_string_map_json(map: &BTreeMap<String, String>) -> String {
+    fn escape_json_str(s: &str, out: &mut String) {
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    let mut out = String::from("{");
+    for (idx, (k, v)) in map.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        escape_json_str(k, &mut out);
+        out.push(':');
+        escape_json_str(v, &mut out);
+    }
+    out.push('}');
+    out
+}
+
+/// 零依赖的 JSON 对象（字符串键值）解码器，与 `encode_string_map_json` 严格互逆。
+pub fn decode_string_map_json(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    let skip_ws = |p: &mut usize| {
+        while *p < bytes.len() && bytes[*p].is_ascii_whitespace() {
+            *p += 1;
+        }
+    };
+    let parse_str = |p: &mut usize| -> Result<String, String> {
+        skip_ws(p);
+        if bytes.get(*p) != Some(&b'"') {
+            return Err("JSON 字符串缺少起始引号".into());
+        }
+        *p += 1;
+        let mut s = String::new();
+        while *p < bytes.len() {
+            let b = bytes[*p];
+            if b == b'"' {
+                *p += 1;
+                return Ok(s);
+            }
+            if b == b'\\' {
+                *p += 1;
+                let esc = *bytes.get(*p).ok_or("JSON 转义意外结束")?;
+                *p += 1;
+                match esc {
+                    b'"' => s.push('"'),
+                    b'\\' => s.push('\\'),
+                    b'/' => s.push('/'),
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    b'b' => s.push('\u{0008}'),
+                    b'f' => s.push('\u{000C}'),
+                    b'u' => {
+                        let hex = raw.get(*p..*p + 4).ok_or("JSON \\u 转义长度不足")?;
+                        let code = u32::from_str_radix(hex, 16).map_err(|_| "JSON \\u 编码无效")?;
+                        let ch = char::from_u32(code).ok_or("JSON Unicode 码点无效")?;
+                        s.push(ch);
+                        *p += 4;
+                    }
+                    _ => return Err("不支持的 JSON 转义字符".into()),
+                }
+            } else {
+                let ch = raw[*p..].chars().next().ok_or("JSON UTF-8 字符无效")?;
+                s.push(ch);
+                *p += ch.len_utf8();
+            }
+        }
+        Err("JSON 字符串未闭合".into())
+    };
+
+    skip_ws(&mut pos);
+    if pos >= bytes.len() {
+        return Ok(BTreeMap::new());
+    }
+    if bytes.get(pos) != Some(&b'{') {
+        return Err("扩展字段 JSON 必须为对象".into());
+    }
+    pos += 1;
+    let mut map = BTreeMap::new();
+    skip_ws(&mut pos);
+    if bytes.get(pos) == Some(&b'}') {
+        return Ok(map);
+    }
+    loop {
+        let k = parse_str(&mut pos)?;
+        skip_ws(&mut pos);
+        if bytes.get(pos) != Some(&b':') {
+            return Err("JSON 对象缺少冒号".into());
+        }
+        pos += 1;
+        let v = parse_str(&mut pos)?;
+        map.insert(k, v);
+        skip_ws(&mut pos);
+        match bytes.get(pos) {
+            Some(&b',') => {
+                pos += 1;
+            }
+            Some(&b'}') => {
+                pos += 1;
+                skip_ws(&mut pos);
+                if pos != bytes.len() {
+                    return Err("JSON 对象后存在多余字符".into());
+                }
+                break;
+            }
+            _ => return Err("JSON 对象缺少逗号或闭合括号".into()),
+        }
+    }
+    Ok(map)
 }
 
 pub fn cents(s: &str) -> Option<i64> {
@@ -241,62 +396,307 @@ fn canonical_candidate_order<'a>(
     }
 }
 
-/// 按 `(币种, 付款方, 收款方, 金额)` 分桶建立候选索引，再用日期范围缩小集合，
-/// 保持多候选并列输出，严禁以文件顺序抢占配对。
-pub fn find_candidates(rows: &[Row], decisions: &[Decision], cfg: MatchConfig) -> Vec<Candidate> {
-    let by_id: BTreeMap<&str, &Row> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
-    let mut confirmed_used: BTreeSet<&str> = BTreeSet::new();
-    let mut distinct_pairs: BTreeSet<(&str, &str)> = BTreeSet::new();
+struct UnionFind {
+    parent: Vec<usize>,
+}
 
-    for d in decisions {
-        match d.kind {
-            ReviewKind::Confirmed => {
-                if let (Some(x), Some(y)) = (by_id.get(d.a.as_str()), by_id.get(d.b.as_str())) {
-                    if classify_pair(x, y, cfg).is_some()
-                        && !confirmed_used.contains(d.a.as_str())
-                        && !confirmed_used.contains(d.b.as_str())
-                    {
-                        confirmed_used.insert(d.a.as_str());
-                        confirmed_used.insert(d.b.as_str());
-                    }
-                }
-            }
-            ReviewKind::Distinct => {
-                distinct_pairs.insert(pair_key(&d.a, &d.b));
-            }
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
         }
     }
 
-    let mut buckets: BTreeMap<(&str, &str, &str, i64), Vec<&Row>> = BTreeMap::new();
-    for r in rows {
-        if confirmed_used.contains(r.id.as_str()) || !named(&r.src) || !named(&r.dst) {
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            if ra < rb {
+                self.parent[rb] = ra;
+            } else {
+                self.parent[ra] = rb;
+            }
+        }
+    }
+}
+
+struct EventGroup<'a> {
+    payer_rows: Vec<&'a Row>,
+    payee_rows: Vec<&'a Row>,
+    all_rows: Vec<&'a Row>,
+    min_day: Option<i64>,
+    max_day: Option<i64>,
+}
+
+impl<'a> EventGroup<'a> {
+    fn from_rows(mut rows: Vec<&'a Row>) -> Self {
+        rows.sort_by(|x, y| {
+            let side_x = if x.owner == x.src { 0u8 } else { 1u8 };
+            let side_y = if y.owner == y.src { 0u8 } else { 1u8 };
+            (side_x, &x.stamp, &x.id).cmp(&(side_y, &y.stamp, &y.id))
+        });
+        let mut payer_rows = Vec::new();
+        let mut payee_rows = Vec::new();
+        let mut min_day: Option<i64> = None;
+        let mut max_day: Option<i64> = None;
+        for &r in &rows {
+            if r.owner == r.src {
+                payer_rows.push(r);
+            } else if r.owner == r.dst {
+                payee_rows.push(r);
+            }
+            if let Some(d) = parse_day_number(&r.stamp) {
+                min_day = Some(min_day.map_or(d, |cur| cur.min(d)));
+                max_day = Some(max_day.map_or(d, |cur| cur.max(d)));
+            }
+        }
+        Self {
+            payer_rows,
+            payee_rows,
+            all_rows: rows,
+            min_day,
+            max_day,
+        }
+    }
+
+    fn is_two_sided(&self) -> bool {
+        !self.payer_rows.is_empty() && !self.payee_rows.is_empty()
+    }
+
+    fn rep(&self) -> &'a Row {
+        self.all_rows[0]
+    }
+}
+
+/// 检验两组观察是否满足“同方重报 / 双方镜像”分层合并条件：
+/// 1. 绝不允许合并包含相同 `(owner, batch_id)` 的两组（保护同批真实双笔付款不被压缩）；
+/// 2. 绝不允许合并存在 `Distinct` 决定的任意两端；
+/// 3. 组间所有跨组行对必须均满足 `classify_pair`（同侧满足 `same_side_max_day_gap`，异侧满足 `mirror_max_day_gap`）；
+/// 4. 分层：若两组存在同侧重叠（双方均有付方行或均有收方行），则归为 `SameSideDuplicate` 层；
+///    否则（一组仅付方、一组仅收方）归为 `TwoSidedMirror` 层。
+fn classify_group_merge<'a>(
+    g1: &EventGroup<'a>,
+    g2: &EventGroup<'a>,
+    distinct_pairs: &BTreeSet<(&str, &str)>,
+    cfg: MatchConfig,
+) -> Option<(&'a Row, &'a Row, CandidateKind, i64)> {
+    // 1. 任一跨组行对必须满足 classify_pair，且不能存在 Distinct 互斥，也不能有同 (owner, batch_id) 冲突
+    for &u in &g1.all_rows {
+        for &v in &g2.all_rows {
+            if distinct_pairs.contains(&pair_key(&u.id, &v.id)) {
+                return None;
+            }
+            if u.owner == v.owner && u.batch_id() == v.batch_id() {
+                return None;
+            }
+            classify_pair(u, v, cfg)?;
+        }
+    }
+
+    let both_payer = !g1.payer_rows.is_empty() && !g2.payer_rows.is_empty();
+    let both_payee = !g1.payee_rows.is_empty() && !g2.payee_rows.is_empty();
+
+    if both_payer || both_payee {
+        // Layer 1：同方跨批重报（若一侧已镜像，补入的同侧跨批重报通过同侧代表行确认）
+        let (x, y) = if both_payer {
+            (g1.payer_rows[0], g2.payer_rows[0])
+        } else {
+            (g1.payee_rows[0], g2.payee_rows[0])
+        };
+        let (_, gap) = classify_pair(x, y, cfg)?;
+        let (first, second) = canonical_candidate_order(x, y, CandidateKind::SameSideDuplicate);
+        Some((first, second, CandidateKind::SameSideDuplicate, gap))
+    } else if !g1.payer_rows.is_empty() && !g2.payee_rows.is_empty() {
+        // Layer 2：双方镜像（g1 为付方簇，g2 为收方簇）
+        let (x, y) = (g1.payer_rows[0], g2.payee_rows[0]);
+        let (_, gap) = classify_pair(x, y, cfg)?;
+        Some((x, y, CandidateKind::TwoSidedMirror, gap))
+    } else if !g2.payer_rows.is_empty() && !g1.payee_rows.is_empty() {
+        // Layer 2：双方镜像（g2 为付方簇，g1 为收方簇）
+        let (x, y) = (g2.payer_rows[0], g1.payee_rows[0]);
+        let (_, gap) = classify_pair(x, y, cfg)?;
+        Some((x, y, CandidateKind::TwoSidedMirror, gap))
+    } else {
+        None
+    }
+}
+
+fn build_groups<'a>(
+    rows: &'a [Row],
+    decisions: &'a [Decision],
+    cfg: MatchConfig,
+) -> (Vec<EventGroup<'a>>, BTreeSet<(&'a str, &'a str)>) {
+    let idx_by_id: BTreeMap<&str, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.id.as_str(), i))
+        .collect();
+    let mut distinct_pairs: BTreeSet<(&'a str, &'a str)> = BTreeSet::new();
+    for d in decisions {
+        if d.kind == ReviewKind::Distinct {
+            distinct_pairs.insert(pair_key(d.a.as_str(), d.b.as_str()));
+        }
+    }
+
+    let mut uf = UnionFind::new(rows.len());
+    // 维护每个连通分量的当前成员，以便在逐条应用 Confirmed 决定时严格校验跨组一致性
+    let mut members: Vec<Vec<usize>> = (0..rows.len()).map(|i| vec![i]).collect();
+
+    for d in decisions {
+        if d.kind != ReviewKind::Confirmed {
+            continue;
+        }
+        let (Some(&ia), Some(&ib)) = (idx_by_id.get(d.a.as_str()), idx_by_id.get(d.b.as_str()))
+        else {
+            continue;
+        };
+        let ra = uf.find(ia);
+        let rb = uf.find(ib);
+        if ra == rb {
+            continue;
+        }
+        // 校验两个分量合并不会违反 (owner, batch_id) 互斥、Distinct 互斥或时间窗规则
+        let ok = members[ra].iter().all(|&u| {
+            members[rb].iter().all(|&v| {
+                let ru = &rows[u];
+                let rv = &rows[v];
+                !distinct_pairs.contains(&pair_key(&ru.id, &rv.id))
+                    && !(ru.owner == rv.owner && ru.batch_id() == rv.batch_id())
+                    && classify_pair(ru, rv, cfg).is_some()
+            })
+        });
+        if ok {
+            uf.union(ra, rb);
+            let new_root = uf.find(ra);
+            let old_root = if new_root == ra { rb } else { ra };
+            let moved = std::mem::take(&mut members[old_root]);
+            members[new_root].extend(moved);
+        }
+    }
+
+    let mut grouped: BTreeMap<usize, Vec<&'a Row>> = BTreeMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        grouped.entry(uf.find(i)).or_default().push(r);
+    }
+    let groups: Vec<EventGroup<'a>> = grouped.into_values().map(EventGroup::from_rows).collect();
+    (groups, distinct_pairs)
+}
+
+/// 校验在当前已确认状态上，是否允许新增一条 `Confirmed` 决定将 `a` 与 `b` 合并为同一事件。
+/// 返回合并所属层级 (`TwoSidedMirror` 或 `SameSideDuplicate`) 或明确拒绝原因。
+pub fn validate_confirm_decision(
+    rows: &[Row],
+    decisions: &[Decision],
+    a: &str,
+    b: &str,
+    cfg: MatchConfig,
+) -> Result<CandidateKind, String> {
+    let ra = rows
+        .iter()
+        .find(|r| r.id == a)
+        .ok_or_else(|| "观察不存在".to_owned())?;
+    let rb = rows
+        .iter()
+        .find(|r| r.id == b)
+        .ok_or_else(|| "观察不存在".to_owned())?;
+    if classify_pair(ra, rb, cfg).is_none() {
+        return Err("不符合镜像或同方重报候选条件".into());
+    }
+    // 若原先对 (a, b) 标为不同笔，现在直接改判确认，则校验时仅排除旧的 Distinct 决定；
+    // 若原先已确认同一对，则保留以阻止重复确认。
+    let target_key = pair_key(a, b);
+    let filtered: Vec<Decision> = decisions
+        .iter()
+        .filter(|d| !(pair_key(&d.a, &d.b) == target_key && d.kind == ReviewKind::Distinct))
+        .cloned()
+        .collect();
+    let (groups, distinct_pairs) = build_groups(rows, &filtered, cfg);
+    let ga_idx = groups
+        .iter()
+        .position(|g| g.all_rows.iter().any(|r| r.id == a))
+        .ok_or_else(|| "观察不存在".to_owned())?;
+    let gb_idx = groups
+        .iter()
+        .position(|g| g.all_rows.iter().any(|r| r.id == b))
+        .ok_or_else(|| "观察不存在".to_owned())?;
+    if ga_idx == gb_idx {
+        return Err("两条观察已归属同一事件，无需重复确认".into());
+    }
+    let ga = &groups[ga_idx];
+    let gb = &groups[gb_idx];
+    // 先给出更具体的冲突原因，便于审计人员定位
+    for &u in &ga.all_rows {
+        for &v in &gb.all_rows {
+            if u.owner == v.owner && u.batch_id() == v.batch_id() {
+                return Err("合并将导致同批次同方两笔真实交易被压成一笔，已按审计红线拒绝".into());
+            }
+            if distinct_pairs.contains(&pair_key(&u.id, &v.id)) {
+                return Err("所在事件组内存在已标为不同笔的观察，请先撤销对应不同笔决定".into());
+            }
+        }
+    }
+    let (_, _, kind, _) = classify_group_merge(ga, gb, &distinct_pairs, cfg)
+        .ok_or_else(|| "所在事件组跨组日期/金额/币种不满足合并条件".to_owned())?;
+    Ok(kind)
+}
+
+/// 按 `(币种, 付款方, 收款方, 金额)` 分桶并对事件组按日期排序滑窗扫描，
+/// 实现同方重报（Layer 1）与双方镜像（Layer 2）分层候选输出；
+/// 即使某事件已完成 `A + B` 双方镜像确认，同方跨批重报 `A2` 仍继续作为待核候选暴露，严禁遗漏或以文件顺序抢占。
+pub fn find_candidates(rows: &[Row], decisions: &[Decision], cfg: MatchConfig) -> Vec<Candidate> {
+    let (groups, distinct_pairs) = build_groups(rows, decisions, cfg);
+    let max_gap = cfg.mirror_max_day_gap.max(cfg.same_side_max_day_gap).max(0);
+
+    let mut buckets: BTreeMap<(&str, &str, &str, i64), Vec<usize>> = BTreeMap::new();
+    for (g_idx, g) in groups.iter().enumerate() {
+        let rep = g.rep();
+        if !named(&rep.src) || !named(&rep.dst) || g.min_day.is_none() || g.max_day.is_none() {
             continue;
         }
         buckets
             .entry((
-                r.currency.as_str(),
-                r.src.as_str(),
-                r.dst.as_str(),
-                r.amount,
+                rep.currency.as_str(),
+                rep.src.as_str(),
+                rep.dst.as_str(),
+                rep.amount,
             ))
             .or_default()
-            .push(r);
+            .push(g_idx);
     }
 
     let mut out = Vec::new();
-    for group in buckets.values() {
-        if group.len() < 2 {
+    for mut g_indices in buckets.into_values() {
+        if g_indices.len() < 2 {
             continue;
         }
-        for i in 0..group.len() {
-            for j in (i + 1)..group.len() {
-                let x = group[i];
-                let y = group[j];
-                if distinct_pairs.contains(&pair_key(&x.id, &y.id)) {
-                    continue;
+        // 按组内最早日期排序，支持 O(N * window) 滑窗提前终止，消除桶内 O(N^2) 全扫描
+        g_indices.sort_by(|&a, &b| {
+            let ga = &groups[a];
+            let gb = &groups[b];
+            (ga.min_day, &ga.rep().id).cmp(&(gb.min_day, &gb.rep().id))
+        });
+
+        for i in 0..g_indices.len() {
+            let gi = &groups[g_indices[i]];
+            let gi_max_day = gi.max_day.unwrap();
+            for &idx_j in &g_indices[(i + 1)..] {
+                let gj = &groups[idx_j];
+                let gj_min_day = gj.min_day.unwrap();
+                // 由于已按 min_day 升序排列，超出最大日期窗口即可直接 break
+                if gj_min_day > gi_max_day + max_gap {
+                    break;
                 }
-                if let Some((kind, day_gap)) = classify_pair(x, y, cfg) {
-                    let (first, second) = canonical_candidate_order(x, y, kind);
+                if let Some((first, second, kind, day_gap)) =
+                    classify_group_merge(gi, gj, &distinct_pairs, cfg)
+                {
                     out.push(Candidate {
                         a: first.id.clone(),
                         b: second.id.clone(),
@@ -307,53 +707,61 @@ pub fn find_candidates(rows: &[Row], decisions: &[Decision], cfg: MatchConfig) -
             }
         }
     }
+
     out.sort_by(|x, y| (x.day_gap, x.kind, &x.a, &x.b).cmp(&(y.day_gap, y.kind, &y.a, &y.b)));
     out
 }
 
 pub fn resolve_events(rows: &[Row], decisions: &[Decision], cfg: MatchConfig) -> Vec<Event> {
-    let by_id: BTreeMap<&str, &Row> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
-    let mut used: BTreeSet<&str> = BTreeSet::new();
-    let mut out = Vec::new();
+    let (groups, _) = build_groups(rows, decisions, cfg);
+    let active_candidates = find_candidates(rows, decisions, cfg);
 
-    for d in decisions {
-        if d.kind != ReviewKind::Confirmed {
-            continue;
+    // 建立行 ID -> 所属事件组索引的映射，按分层规则精确判定哪些组应待核：
+    // - 当一组已完成双方镜像确认（含付方与收方双边证据）而另一组为单侧额外跨批重报候选时，
+    //   已确认的双方镜像事件保持确定边（100 元 1 笔），仅令额外的单侧重报组待核（绝不整条边消失或计成 200）；
+    // - 其余情况（未确认双方镜像、先确认同方重报但尚未确认镜像、或双侧未决重报）双方均保守待核。
+    let mut group_of_row: BTreeMap<&str, usize> = BTreeMap::new();
+    for (g_idx, g) in groups.iter().enumerate() {
+        for r in &g.all_rows {
+            group_of_row.insert(r.id.as_str(), g_idx);
         }
-        if let (Some(x), Some(y)) = (by_id.get(d.a.as_str()), by_id.get(d.b.as_str())) {
-            if let Some((kind, _)) = classify_pair(x, y, cfg) {
-                if !used.contains(d.a.as_str()) && !used.contains(d.b.as_str()) {
-                    used.insert(d.a.as_str());
-                    used.insert(d.b.as_str());
-                    let (first, second) = canonical_candidate_order(x, y, kind);
-                    out.push(Event {
-                        row: first.clone(),
-                        refs: vec![first.clone(), second.clone()],
-                        pending: false,
-                    });
+    }
+
+    let mut pending_groups: BTreeSet<usize> = BTreeSet::new();
+    for c in &active_candidates {
+        let (Some(&ga), Some(&gb)) = (
+            group_of_row.get(c.a.as_str()),
+            group_of_row.get(c.b.as_str()),
+        ) else {
+            continue;
+        };
+        if c.kind == CandidateKind::SameSideDuplicate {
+            let a_two = groups[ga].is_two_sided();
+            let b_two = groups[gb].is_two_sided();
+            match (a_two, b_two) {
+                (true, false) => {
+                    pending_groups.insert(gb);
+                    continue;
                 }
+                (false, true) => {
+                    pending_groups.insert(ga);
+                    continue;
+                }
+                _ => {}
             }
         }
+        pending_groups.insert(ga);
+        pending_groups.insert(gb);
     }
 
-    let active_candidates = find_candidates(rows, decisions, cfg);
-    let mut pending_ids: BTreeSet<&str> = BTreeSet::new();
-    for c in &active_candidates {
-        pending_ids.insert(c.a.as_str());
-        pending_ids.insert(c.b.as_str());
+    let mut out = Vec::with_capacity(groups.len());
+    for (g_idx, g) in groups.into_iter().enumerate() {
+        let pending = pending_groups.contains(&g_idx);
+        let refs: Vec<Row> = g.all_rows.into_iter().cloned().collect();
+        let row = refs[0].clone();
+        out.push(Event { row, refs, pending });
     }
-
-    for r in rows {
-        if used.contains(r.id.as_str()) {
-            continue;
-        }
-        out.push(Event {
-            row: r.clone(),
-            refs: vec![r.clone()],
-            pending: pending_ids.contains(r.id.as_str()),
-        });
-    }
-    out.sort_by_key(|e| (e.row.stamp.clone(), e.row.id.clone()));
+    out.sort_by(|a, b| (&a.row.stamp, &a.row.id).cmp(&(&b.row.stamp, &b.row.id)));
     out
 }
 
@@ -396,13 +804,42 @@ pub fn total(es: &[Event]) -> i128 {
     es.iter().map(|e| i128::from(e.row.amount)).sum()
 }
 
+fn strictly_after(later: &str, earlier: &str) -> bool {
+    let (Some(ld), Some(ed)) = (later.get(..10), earlier.get(..10)) else {
+        return false;
+    };
+    ld > ed || (later.len() == 19 && earlier.len() == 19 && later > earlier)
+}
+
 // Query relation candidates only. Never add path amounts to claim attribution.
+// 按付款方 `src` 建立日期升序索引 + 二分定位，避免每跳 O(E) 全量扫描。
 pub fn forward(es: &[Event], anchor: &str, hops: usize) -> Result<Vec<Event>, String> {
-    let i = es
+    let start_idx = es
         .iter()
         .position(|e| e.refs.iter().any(|r| r.id == anchor))
         .ok_or("锚点已失效")?;
-    let mut todo = VecDeque::from([(i, 0)]);
+
+    // 预建非待核付方支出索引：src -> Vec<(day_prefix, stamp, event_idx)>（按日期升序）
+    let mut outgoing_by_src: BTreeMap<&str, Vec<(&str, &str, usize)>> = BTreeMap::new();
+    for (j, ev) in es.iter().enumerate() {
+        if ev.pending {
+            continue;
+        }
+        // 多证据事件中寻找付方观察（若存在付方记录，取其最早付方时间）
+        if let Some(out_row) = ev.refs.iter().find(|r| r.owner == r.src) {
+            if let Some(day) = out_row.stamp.get(..10) {
+                outgoing_by_src
+                    .entry(out_row.src.as_str())
+                    .or_default()
+                    .push((day, out_row.stamp.as_str(), j));
+            }
+        }
+    }
+    for list in outgoing_by_src.values_mut() {
+        list.sort_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+    }
+
+    let mut todo = VecDeque::from([(start_idx, 0usize)]);
     let mut seen = BTreeSet::new();
     while let Some((a, depth)) = todo.pop_front() {
         if !seen.insert(a) || depth >= hops {
@@ -412,18 +849,26 @@ pub fn forward(es: &[Event], anchor: &str, hops: usize) -> Result<Vec<Event>, St
         if e.pending || !named(&e.row.dst) {
             continue;
         }
-        let Some(incoming) = e.refs.iter().find(|r| r.owner == r.dst) else {
+        // 支持多证据事件：收集该事件在收款方账簿上的全部入账观察
+        let incoming_rows: Vec<&Row> = e.refs.iter().filter(|r| r.owner == r.dst).collect();
+        if incoming_rows.is_empty() {
+            continue;
+        }
+        let Some(cands) = outgoing_by_src.get(e.row.dst.as_str()) else {
             continue;
         };
-        for (j, b) in es.iter().enumerate() {
-            let r = &b.row;
-            if !b.pending
-                && r.src == incoming.dst
-                && r.owner == r.src
-                && (r.stamp[..10] > incoming.stamp[..10]
-                    || (r.stamp.len() == 19
-                        && incoming.stamp.len() == 19
-                        && r.stamp > incoming.stamp))
+        // 取收款方入账观察中最早日期作为二分起点
+        let Some(min_inc_day) = incoming_rows.iter().filter_map(|r| r.stamp.get(..10)).min() else {
+            continue;
+        };
+        let pos = cands.partition_point(|&(d, _, _)| d < min_inc_day);
+        for &(_, out_stamp, j) in &cands[pos..] {
+            if seen.contains(&j) {
+                continue;
+            }
+            if incoming_rows
+                .iter()
+                .any(|inc| strictly_after(out_stamp, &inc.stamp))
             {
                 todo.push_back((j, depth + 1));
             }
@@ -486,6 +931,9 @@ mod tests {
             stamp: stamp.into(),
             amount,
             after: None,
+            orig_seq: 0,
+            ledger_seq: None,
+            meta: RowMeta::default(),
             evidence: id.into(),
             note: String::new(),
         }
@@ -496,6 +944,16 @@ mod tests {
         assert_eq!(cents("-0.01"), Some(-1));
         assert_eq!(cents("1.234"), None);
         assert_eq!(cents("92233720368547758.08"), None);
+    }
+
+    #[test]
+    fn json_map_roundtrip_handles_unicode_and_escapes() {
+        let mut m = BTreeMap::new();
+        m.insert("交易渠道".into(), "网银\"直连\"\n测试\\路径".into());
+        m.insert("IP地址".into(), "10.0.0.1".into());
+        let encoded = encode_string_map_json(&m);
+        let decoded = decode_string_map_json(&encoded).unwrap();
+        assert_eq!(decoded, m);
     }
 
     #[test]
@@ -593,6 +1051,8 @@ mod tests {
             (rem[0].a.as_str(), rem[0].b.as_str()),
             ("batchA:3", "batchB:2")
         );
+        // 红线反例：已确认 (a1, b2) 后，试图把同批的 a2 也并入 b2 必须被明确拒绝
+        assert!(validate_confirm_decision(&both, &[d1.clone()], &a2.id, &b2.id, cfg).is_err());
 
         // 确认第二对 (a2, b1) -> 4 条观察合并为 2 笔事件、1 条边 20 万
         let d2 = Decision {
@@ -667,6 +1127,139 @@ mod tests {
         assert_eq!(total(&es_dist), 120_000_000);
     }
 
+    /// P2.6 ① 核心回归：同方重报与双方镜像分层，一事件可多证据（3证据/4证据/正反序确认/撤销/真实双笔反例）。
+    #[test]
+    fn layered_multi_evidence_three_and_four_refs_both_orders_and_undo() {
+        let a1 = mk_row("bA1:2", "A", "A", "B", "CNY", "2025-06-02 10:00:00", 10_000);
+        let a2 = mk_row("bA2:2", "A", "A", "B", "CNY", "2025-06-02 10:00:00", 10_000);
+        let b1 = mk_row("bB1:2", "B", "A", "B", "CNY", "2025-06-02 10:00:00", 10_000);
+        let b2 = mk_row("bB2:2", "B", "A", "B", "CNY", "2025-06-02 10:00:00", 10_000);
+        let cfg = MatchConfig::default();
+
+        // === 1. 三证据正序：先确认 A1+B1 双方镜像 -> 保留确定边 100 元 1 笔，仅额外单条 A2 待核（不消失也不变 200）；再确认 A1+A2 -> 3 证据只计 100 ===
+        let three = vec![a1.clone(), a2.clone(), b1.clone()];
+        let d_ab = Decision {
+            a: a1.id.clone(),
+            b: b1.id.clone(),
+            kind: ReviewKind::Confirmed,
+            reason: "先核双边镜像".into(),
+        };
+        let cands_after_ab = find_candidates(&three, &[d_ab.clone()], cfg);
+        assert_eq!(cands_after_ab.len(), 1);
+        assert_eq!(cands_after_ab[0].kind, CandidateKind::SameSideDuplicate);
+        assert_eq!(
+            (cands_after_ab[0].a.as_str(), cands_after_ab[0].b.as_str()),
+            ("bA1:2", "bA2:2")
+        );
+        let es_after_ab = resolve_events(&three, &[d_ab.clone()], cfg);
+        let ev_ab = es_after_ab
+            .iter()
+            .find(|e| e.refs.iter().any(|r| r.id == a1.id))
+            .unwrap();
+        let ev_a2 = es_after_ab
+            .iter()
+            .find(|e| e.refs.iter().any(|r| r.id == a2.id))
+            .unwrap();
+        assert!(
+            !ev_ab.pending && ev_ab.refs.len() == 2,
+            "A+B 已确认镜像后必须保持确定状态，不能整条边消失"
+        );
+        assert!(
+            ev_a2.pending && ev_a2.refs.len() == 1,
+            "确认 A+B 后额外单条 A2 必须仍处于待核状态，严禁计成 200"
+        );
+        let g_after_ab = project(&es_after_ab);
+        let ab_edge = &g_after_ab[&("A".into(), "B".into())];
+        assert_eq!((ab_edge.len(), total(ab_edge)), (1, 10_000));
+
+        // 校验 A2 先导入 vs A2 后补完全一致（事件数量、pending 分布与投影边逐项一致）
+        let three_late_a2 = vec![a1.clone(), b1.clone(), a2.clone()];
+        let es_late_a2 = resolve_events(&three_late_a2, &[d_ab.clone()], cfg);
+        let g_late_a2 = project(&es_late_a2);
+        assert_eq!(
+            (
+                g_late_a2[&("A".into(), "B".into())].len(),
+                total(&g_late_a2[&("A".into(), "B".into())])
+            ),
+            (1, 10_000)
+        );
+        assert!(
+            es_late_a2
+                .iter()
+                .find(|e| e.refs.iter().any(|r| r.id == a2.id))
+                .unwrap()
+                .pending
+        );
+
+        let d_aa = Decision {
+            a: a1.id.clone(),
+            b: a2.id.clone(),
+            kind: ReviewKind::Confirmed,
+            reason: "再核同方跨批重报".into(),
+        };
+        assert_eq!(
+            validate_confirm_decision(&three, &[d_ab.clone()], &a1.id, &a2.id, cfg).unwrap(),
+            CandidateKind::SameSideDuplicate
+        );
+        let es_3 = resolve_events(&three, &[d_ab.clone(), d_aa.clone()], cfg);
+        assert!(find_candidates(&three, &[d_ab.clone(), d_aa.clone()], cfg).is_empty());
+        assert_eq!(es_3.len(), 1);
+        assert!(!es_3[0].pending);
+        assert_eq!(es_3[0].refs.len(), 3);
+        assert_eq!(total(&es_3), 10_000);
+        let g3 = project(&es_3);
+        assert_eq!(total(&g3[&("A".into(), "B".into())]), 10_000);
+
+        // === 2. 三证据反序：先确认 A1+A2 同方重报而尚未确认镜像 -> 双方保守待核，再确认 A1+B1 -> 3 证据只计 100 ===
+        let cands_rev = find_candidates(&three, &[d_aa.clone()], cfg);
+        assert_eq!(cands_rev.len(), 1);
+        assert_eq!(cands_rev[0].kind, CandidateKind::TwoSidedMirror);
+        assert_eq!(
+            (cands_rev[0].a.as_str(), cands_rev[0].b.as_str()),
+            ("bA1:2", "bB1:2")
+        );
+        let es_rev_pending = resolve_events(&three, &[d_aa.clone()], cfg);
+        assert!(es_rev_pending.iter().all(|e| e.pending));
+        assert!(project(&es_rev_pending).is_empty());
+        let es_rev_done = resolve_events(&three, &[d_aa.clone(), d_ab.clone()], cfg);
+        assert_eq!(es_rev_done.len(), 1);
+        assert_eq!(es_rev_done[0].refs.len(), 3);
+        assert_eq!(total(&es_rev_done), 10_000);
+
+        // 撤销 d_ab（保留 d_aa）-> 恢复 1 组 TwoSidedMirror 候选，两者待核
+        let cands_undo = find_candidates(&three, &[d_aa.clone()], cfg);
+        assert_eq!(cands_undo.len(), 1);
+        assert_eq!(cands_undo[0].kind, CandidateKind::TwoSidedMirror);
+
+        // === 3. 四证据：A1+A2+B1+B2 跨批双向重报 -> 全部合并为 1 事件 4 证据只计 100 ===
+        let four = vec![a1.clone(), a2.clone(), b1.clone(), b2.clone()];
+        let d_bb = Decision {
+            a: b1.id.clone(),
+            b: b2.id.clone(),
+            kind: ReviewKind::Confirmed,
+            reason: "B侧跨批重报".into(),
+        };
+        let ds_4 = vec![d_ab.clone(), d_aa.clone(), d_bb.clone()];
+        assert!(find_candidates(&four, &ds_4, cfg).is_empty());
+        let es_4 = resolve_events(&four, &ds_4, cfg);
+        assert_eq!(es_4.len(), 1);
+        assert!(!es_4[0].pending);
+        assert_eq!(es_4[0].refs.len(), 4);
+        assert_eq!(total(&es_4), 10_000);
+
+        // 标为不同笔反例：A1+B1 确认，且明确将 A1 与 A2 标为不同笔 -> A2 不再并入，计 2 事件 200
+        let d_aa_dist = Decision {
+            a: a1.id.clone(),
+            b: a2.id.clone(),
+            kind: ReviewKind::Distinct,
+            reason: "核对回单确属两笔独立交易".into(),
+        };
+        let es_dist = resolve_events(&three, &[d_ab.clone(), d_aa_dist], cfg);
+        assert_eq!(es_dist.len(), 2);
+        assert!(es_dist.iter().all(|e| !e.pending));
+        assert_eq!(total(&es_dist), 20_000);
+    }
+
     #[test]
     fn candidate_index_filters_by_currency_and_date_range() {
         let a = mk_row(
@@ -712,6 +1305,104 @@ mod tests {
         assert_eq!(
             (cands[0].a.as_str(), cands[0].b.as_str(), cands[0].day_gap),
             ("b1:2", "b2:2", 1)
+        );
+    }
+
+    /// P2.6 ⑦ 合成规模测试：同桶 6,000 行跨 1,500 天滑窗候选检索 + 6,000 事件索引 forward 时序追踪。
+    #[test]
+    fn synthetic_scale_candidate_window_and_indexed_forward() {
+        let base_day = 2020_i64;
+        // 构造 6,000 行落入同一个 (CNY, A, B, 10000) 热桶，但分布在不同日期（每 3 天一对 A+B）
+        let mut rows = Vec::with_capacity(6_000);
+        for k in 0..3_000usize {
+            let year = base_day + (k / 300) as i64;
+            let month = ((k % 300) / 28) + 1;
+            let day = (k % 28) + 1;
+            let stamp = format!("{year:04}-{month:02}-{day:02} 10:00:00");
+            rows.push(mk_row(
+                &format!("bA:{k}"),
+                "A",
+                "A",
+                "B",
+                "CNY",
+                &stamp,
+                10_000,
+            ));
+            rows.push(mk_row(
+                &format!("bB:{k}"),
+                "B",
+                "A",
+                "B",
+                "CNY",
+                &stamp,
+                10_000,
+            ));
+        }
+        let t0 = std::time::Instant::now();
+        let cands = find_candidates(
+            &rows,
+            &[],
+            MatchConfig {
+                mirror_max_day_gap: 0,
+                same_side_max_day_gap: 0,
+            },
+        );
+        let elapsed_cands = t0.elapsed();
+        assert_eq!(cands.len(), 3_000);
+        assert!(
+            elapsed_cands.as_secs() < 5,
+            "滑窗候选检索耗时过长：{elapsed_cands:?}"
+        );
+
+        // 构造 6,000 条事件的合成图：1 条 4 跳真实链路 + 5,996 条无关/早于入账时间的干扰事件
+        let mut events = Vec::with_capacity(6_000);
+        let anchor_row = mk_row("b0:1", "A", "F", "A", "CNY", "2025-06-10 10:00:00", 100_000);
+        events.push(Event {
+            row: anchor_row.clone(),
+            refs: vec![anchor_row],
+            pending: false,
+        });
+        let hop1_p = mk_row("b1:1", "A", "A", "B", "CNY", "2025-06-11 10:00:00", 80_000);
+        let hop1_r = mk_row("b2:1", "B", "A", "B", "CNY", "2025-06-11 10:00:00", 80_000);
+        events.push(Event {
+            row: hop1_p.clone(),
+            refs: vec![hop1_p, hop1_r],
+            pending: false,
+        });
+        let hop2_p = mk_row("b2:2", "B", "B", "C", "CNY", "2025-06-12 10:00:00", 70_000);
+        let hop2_r = mk_row("b3:1", "C", "B", "C", "CNY", "2025-06-12 10:00:00", 70_000);
+        events.push(Event {
+            row: hop2_p.clone(),
+            refs: vec![hop2_p, hop2_r],
+            pending: false,
+        });
+        let hop3_p = mk_row("b3:2", "C", "C", "D", "CNY", "2025-06-13 10:00:00", 60_000);
+        events.push(Event {
+            row: hop3_p.clone(),
+            refs: vec![hop3_p],
+            pending: false,
+        });
+        // 大量早于入账时间的 A/B/C 支出干扰项 + 其他账户干扰项
+        for i in 0..5_996usize {
+            let (src, dst, stamp) = match i % 3 {
+                0 => ("A", "X1", "2025-06-09 09:00:00"), // 早于 F->A，绝不可命中
+                1 => ("B", "X2", "2025-06-11 09:59:59"), // 早于 A->B 1 秒，绝不可命中
+                _ => ("Z_OTHER", "Z_DST", "2025-06-20 10:00:00"),
+            };
+            let r = mk_row(&format!("noise:{i}"), src, src, dst, "CNY", stamp, 500);
+            events.push(Event {
+                row: r.clone(),
+                refs: vec![r],
+                pending: false,
+            });
+        }
+        let t1 = std::time::Instant::now();
+        let reached = forward(&events, "b0:1", 4).unwrap();
+        let elapsed_fwd = t1.elapsed();
+        assert_eq!(reached.len(), 4);
+        assert!(
+            elapsed_fwd.as_secs() < 5,
+            "索引 forward 追踪耗时过长：{elapsed_fwd:?}"
         );
     }
 }

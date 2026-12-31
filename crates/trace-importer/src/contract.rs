@@ -1,14 +1,22 @@
 //! 将人工确认后的映射方案（MappingPlan）物化为审钱钱标准合同 v1（StandardWorkbook），
 //! 并支持导出标准合同 v1 XLSX 留底（保留原表名、原行号与核验状态）。
+//!
+//! P2.6 安全约束：
+//! - 逐行强制校验币种为 CNY，发现外币或混币立即全批阻断（`UNSUPPORTED_CURRENCY` / `MIXED_CURRENCY`）；
+//! - 金额/余额列头与计划单位必须一致，禁止元/万元混算（`INCONSISTENT_AMOUNT_UNIT`）；
+//! - 多卡未获人工确认时严禁自动合账（`UNCONFIRMED_MULTI_CARD`）；
+//! - 存在公式单元格或阻断项时，**严禁借 `export_standard_xlsx()` 导出纯值绕过公式或质检阻断**；
+//! - 结构化保留 `extra_fields`（卡号、对方行、冲正红字、渠道、商户、IP/MAC 等）与实际规则 SHA-256 摘要。
 
 use crate::mapper::{ImportAnalysis, MappingPlan, TableMode};
 use crate::normalize::{
     format_cents_plain, parse_account_cell, parse_amount_cell, parse_date_time_cell,
 };
-use crate::reader::{col_letter, CellVal, FormulaCell};
+use crate::reader::{col_letter, CellVal, FileKind, FormulaCell};
 use crate::schema::{is_reversal_text, normalize_currency, parse_direction_text, FieldRole};
+use crate::structure::SheetRole;
 use rust_xlsxwriter::{Color, Format, Workbook};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const CONTRACT_META_KEYS: [&str; 13] = [
@@ -51,13 +59,15 @@ pub struct StandardRow {
     pub direction: String, // "收" 或 "付"
     pub amount: String,    // 正数元，两位小数
     pub balance: String,   // 空或元，两位小数
+    pub currency: String,  // 归一化币种，首版严格强制 CNY
     pub self_card: String, // 本行原始交易卡号（与主账号独立保留）
     pub counter_account: String,
     pub counter_name: String,
     pub counter_bank: String,
     pub bank_ref: String,
     pub summary: String,
-    pub extra_clues: String, // 扩展审计线索（交易渠道/扩充备注/商户/第三方订单号/IP/MAC等）
+    pub extra_clues: String,                    // 展示用扩展审计线索文本
+    pub extra_fields: BTreeMap<String, String>, // 结构化扩展审计字段键值
     pub orig_sheet: String,
     pub orig_row: usize, // 1-based physical row in original file
     pub orig_page: String,
@@ -91,16 +101,66 @@ pub enum MaterializedRow {
 pub struct StandardWorkbook {
     pub original_hash: String,
     pub original_name: String,
+    pub source_sheet: String,
+    pub rules_version: String,
+    pub rules_digest: String,
+    pub mapping_version: String,
     pub meta: BTreeMap<String, String>,
     pub rows: Vec<MaterializedRow>,
     pub formula_holds: Vec<FormulaCell>,
+    pub blocking_holds: Vec<NormalizedIssue>,
     pub warnings: Vec<String>,
     pub excluded_footer_count: usize,
 }
 
 impl StandardWorkbook {
+    pub fn has_blocking_holds(&self) -> bool {
+        !self.formula_holds.is_empty() || !self.blocking_holds.is_empty()
+    }
+
     /// 导出为审钱钱标准合同 v1 `.xlsx`（两张工作表：「来源」+「流水」），便于审计底稿留存与复核。
+    /// 红线：原表含公式单元格（`FORMULA_CELL`）或存在全批阻断项（混币/单位冲突/未确认多卡等）时，
+    /// 必须直接拒绝导出，防止借导出纯值绕过质检。
     pub fn export_standard_xlsx(&self, out_path: &Path) -> Result<(), String> {
+        if !self.formula_holds.is_empty() {
+            let locs: Vec<String> = self
+                .formula_holds
+                .iter()
+                .take(5)
+                .map(|f| {
+                    format!(
+                        "{}!{}第{}行(={})",
+                        f.sheet,
+                        col_letter(f.col_idx),
+                        f.row,
+                        f.formula
+                    )
+                })
+                .collect();
+            return Err(format!(
+                "拒绝导出标准表（FORMULA_CELL）：原文件含 {} 处公式单元格（{}），禁止借导出纯值绕过公式拦截，请先在源表核验并固化纯值",
+                self.formula_holds.len(),
+                locs.join("；")
+            ));
+        }
+        if !self.blocking_holds.is_empty() {
+            let details: Vec<String> = self
+                .blocking_holds
+                .iter()
+                .take(5)
+                .map(|h| {
+                    format!(
+                        "{}({}!第{}行 [{}]: {})",
+                        h.code, h.sheet, h.row, h.col, h.detail
+                    )
+                })
+                .collect();
+            return Err(format!(
+                "拒绝导出标准表：存在 {} 项全批阻断问题（{}），请先解决后再导出",
+                self.blocking_holds.len(),
+                details.join("；")
+            ));
+        }
         if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败：{e}"))?;
         }
@@ -181,7 +241,9 @@ impl StandardWorkbook {
 }
 
 /// 根据人工确认的 `MappingPlan` 将原始表格归一为 `StandardWorkbook`。
-/// 若仍有未解决的列冲突或缺失本方账号/核心列，直接返回中文错误原因，绝不静默猜测。
+/// 若仍有未解决的列冲突或缺失本方账号/核心列，直接返回中文错误原因，绝不静默猜测；
+/// 对公式单元格、外币/混币、金额单位冲突与未确认多卡合账，写入 `formula_holds` / `blocking_holds`，
+/// 保证内存直检（`inspect_standard_workbook`）与标准表导出（`export_standard_xlsx`）双重拦截。
 pub fn materialize(
     analysis: &ImportAnalysis,
     plan: &MappingPlan,
@@ -236,6 +298,119 @@ pub fn materialize(
     }
 
     let sheet = &analysis.workbook.sheets[analysis.selected_sheet];
+    let hdr_phys_row = analysis
+        .header_row_idx
+        .map(|i| sheet.physical_row(i))
+        .unwrap_or(1);
+
+    let mut blocking_holds: Vec<NormalizedIssue> = Vec::new();
+    let push_hold = |holds: &mut Vec<NormalizedIssue>,
+                     sheet_name: &str,
+                     row: usize,
+                     col: &str,
+                     code: &str,
+                     raw_value: String,
+                     detail: String| {
+        holds.push(NormalizedIssue {
+            sheet: sheet_name.to_owned(),
+            row,
+            col: col.to_owned(),
+            code: code.to_owned(),
+            raw_value,
+            detail,
+            raw_line: String::new(),
+            rough_stamp: String::new(),
+            rough_amount: None,
+        });
+    };
+
+    // 1. 收集选中流水页以及相关开户信息页中的全部公式单元格（防止任何来源页隐藏公式）
+    let mut formula_holds = sheet.formulas.clone();
+    for ss in &analysis.sheet_summaries {
+        if ss.index != analysis.selected_sheet && ss.role == SheetRole::AccountInfo {
+            formula_holds.extend(analysis.workbook.sheets[ss.index].formulas.iter().cloned());
+        }
+    }
+    if analysis.workbook.kind == FileKind::Xlsx && !sheet.formula_check_supported {
+        push_hold(
+            &mut blocking_holds,
+            &sheet.name,
+            0,
+            "-",
+            "FORMULA_READ_ERROR",
+            String::new(),
+            "XLSX 工作表公式检查失败，拒绝信任缓存值".into(),
+        );
+    }
+
+    // 2. 校验映射后的全部金额/余额列头单位一致且与 plan.amount_unit 一致
+    let money_roles = [
+        FieldRole::Amount,
+        FieldRole::IncomeAmount,
+        FieldRole::ExpenseAmount,
+        FieldRole::Balance,
+    ];
+    let mut explicit_money_units = Vec::new();
+    for m in &eff_maps {
+        if money_roles.contains(&m.role) && m.col_idx.is_some() {
+            if let Some(u) = m.unit_hint {
+                explicit_money_units.push((m.header_text.clone(), u));
+            }
+        }
+    }
+    let has_yuan_hint = explicit_money_units
+        .iter()
+        .any(|(_, u)| *u == crate::schema::AmountUnit::Yuan);
+    let has_wan_hint = explicit_money_units
+        .iter()
+        .any(|(_, u)| *u == crate::schema::AmountUnit::TenThousandYuan);
+    if has_yuan_hint && has_wan_hint {
+        let desc: Vec<String> = explicit_money_units
+            .iter()
+            .map(|(h, u)| format!("{}={}", h, u.label()))
+            .collect();
+        push_hold(
+            &mut blocking_holds,
+            &sheet.name,
+            hdr_phys_row,
+            "金额/余额单位",
+            "INCONSISTENT_AMOUNT_UNIT",
+            desc.join(" | "),
+            "同一表内金额或余额列标注了不一致的金额单位（元 vs 万元），禁止静默折算".into(),
+        );
+    } else if let Some((hdr_name, u)) = explicit_money_units
+        .iter()
+        .find(|(_, u)| *u != plan.amount_unit)
+    {
+        push_hold(
+            &mut blocking_holds,
+            &sheet.name,
+            hdr_phys_row,
+            hdr_name,
+            "INCONSISTENT_AMOUNT_UNIT",
+            format!("列头={} / 计划={}", u.label(), plan.amount_unit.label()),
+            format!(
+                "列「{hdr_name}」标注单位为「{}」，与当前计划单位「{}」不一致",
+                u.label(),
+                plan.amount_unit.label()
+            ),
+        );
+    }
+
+    // 3. 校验声明币种必须为 CNY
+    let declared_currency = normalize_currency(&plan.currency);
+    if declared_currency != "CNY" {
+        push_hold(
+            &mut blocking_holds,
+            &sheet.name,
+            0,
+            "币种",
+            "UNSUPPORTED_CURRENCY",
+            plan.currency.clone(),
+            format!("声明币种为「{declared_currency}」，首版仅支持单币种 CNY"),
+        );
+    }
+
     let time_col = col_of(FieldRole::TradeTime);
     let dir_col = col_of(FieldRole::Direction);
     let amt_col = col_of(FieldRole::Amount);
@@ -256,10 +431,8 @@ pub fn materialize(
     let summary_col = col_of(FieldRole::Summary);
     let curr_col = col_of(FieldRole::Currency);
 
-    let confirmed_cards: std::collections::BTreeSet<String> =
-        plan.parsed_cards().into_iter().collect();
-    let eff_mapped_cols: std::collections::BTreeSet<usize> =
-        eff_maps.iter().filter_map(|m| m.col_idx).collect();
+    let confirmed_cards: BTreeSet<String> = plan.parsed_cards().into_iter().collect();
+    let eff_mapped_cols: BTreeSet<usize> = eff_maps.iter().filter_map(|m| m.col_idx).collect();
     let active_extra_cols: Vec<(usize, String)> = analysis
         .extra_clue_columns
         .iter()
@@ -269,7 +442,6 @@ pub fn materialize(
 
     let mut effective_owner = owner_trimmed.to_owned();
     let mut effective_owner_name = plan.owner_name.trim().to_owned();
-    let mut currency = normalize_currency(&plan.currency);
 
     let mut materialized: Vec<MaterializedRow> = Vec::new();
     let slice = sheet
@@ -279,9 +451,7 @@ pub fn materialize(
 
     let rules = &analysis.rules;
 
-    // 预先探测单账户方向模式下，全表「借/付」行的正负号习惯：
-    // - 绝大多数银行正常借方金额为正数，负数为红字冲正（借方 -5000 表示资金回冲 +5000）；
-    // - 少数银行习惯全表支出全部带负号（此时全表不存在正数借方行）。
+    // 预先探测单账户方向模式下，全表「借/付」行的正负号习惯
     let has_positive_debit = if mode == TableMode::SingleAccountDirection {
         slice.iter().any(|row| {
             let dir_txt = dir_col
@@ -311,6 +481,11 @@ pub fn materialize(
         (0..slice.len()).collect()
     };
 
+    let mut seen_currencies: BTreeSet<String> = BTreeSet::new();
+    let mut seen_non_empty_cards: BTreeSet<String> = BTreeSet::new();
+    let mut seen_self_accounts: BTreeSet<String> = BTreeSet::new();
+    let mut unconfirmed_card_reported: BTreeSet<String> = BTreeSet::new();
+
     for rel_i in row_indices {
         let row = &slice[rel_i];
         if row.iter().all(CellVal::is_empty) {
@@ -326,19 +501,33 @@ pub fn materialize(
                 .unwrap_or_default()
         };
 
-        // 从行内首条有效记录补齐本方户名/币种（仅当计划未填时）
         if effective_owner_name.is_empty() {
             let n = get_text(self_name_col);
             if !n.is_empty() {
                 effective_owner_name = n;
             }
         }
+
+        // 逐行强制校验币种：非 CNY 行直接记录全批阻断，严禁静默当成 CNY
+        let mut row_currency = declared_currency.clone();
         if let Some(cc) = curr_col {
             let rc = get_text(Some(cc));
             if !rc.is_empty() {
                 let norm_c = normalize_currency(&rc);
-                if norm_c != currency && plan.currency.trim().is_empty() {
-                    currency = norm_c;
+                seen_currencies.insert(norm_c.clone());
+                row_currency = norm_c.clone();
+                if norm_c != "CNY" {
+                    push_hold(
+                        &mut blocking_holds,
+                        &sheet.name,
+                        phys_row,
+                        "币种",
+                        "UNSUPPORTED_CURRENCY",
+                        rc,
+                        format!(
+                            "第 {phys_row} 行币种为「{norm_c}」，首版仅支持单币种 CNY，已阻断入库"
+                        ),
+                    );
                 }
             }
         }
@@ -358,49 +547,59 @@ pub fn materialize(
             })
             .map(i64::abs);
 
-        let build_extra_clues =
-            |row_self_card: &str, row_other_bank: &str, reversal_tag: Option<&str>| -> String {
-                let mut parts = Vec::new();
-                if !row_self_card.is_empty() {
-                    parts.push(format!("卡号={row_self_card}"));
-                } else if self_card_col.is_some() {
-                    // 显式保留账户级无卡流水（如结息、计息、账户费）标记，避免按卡筛选时遗漏
-                    parts.push("卡号=(无卡/主账户)".into());
+        let build_extra = |row_self_card: &str,
+                           row_other_bank: &str,
+                           reversal_tag: Option<&str>|
+         -> (String, BTreeMap<String, String>) {
+            let mut parts = Vec::new();
+            let mut map = BTreeMap::new();
+            if !row_self_card.is_empty() {
+                parts.push(format!("卡号={row_self_card}"));
+                map.insert("卡号".into(), row_self_card.to_owned());
+            } else if self_card_col.is_some() {
+                parts.push("卡号=(无卡/主账户)".into());
+                map.insert("卡号".into(), "(无卡/主账户)".into());
+            }
+            if let Some(tag) = reversal_tag {
+                parts.push(format!("冲正红字={tag}"));
+                map.insert("冲正红字".into(), tag.to_owned());
+            }
+            if !row_other_bank.is_empty() {
+                parts.push(format!("对方行={row_other_bank}"));
+                map.insert("对方行".into(), row_other_bank.to_owned());
+            }
+            for (c_idx, col_name) in &active_extra_cols {
+                let val = row
+                    .get(*c_idx)
+                    .map(CellVal::display_text)
+                    .unwrap_or_default();
+                if !val.is_empty() {
+                    parts.push(format!("{col_name}={val}"));
+                    map.insert(col_name.clone(), val);
                 }
-                if let Some(tag) = reversal_tag {
-                    parts.push(format!("冲正红字={tag}"));
-                }
-                if !row_other_bank.is_empty() {
-                    parts.push(format!("对方行={row_other_bank}"));
-                }
-                for (c_idx, col_name) in &active_extra_cols {
-                    let val = row
-                        .get(*c_idx)
-                        .map(CellVal::display_text)
-                        .unwrap_or_default();
-                    if !val.is_empty() {
-                        parts.push(format!("{col_name}={val}"));
-                    }
-                }
-                parts.join(" | ")
-            };
+            }
+            (parts.join(" | "), map)
+        };
 
         let make_quarantine = |col: &str, code: &str, raw_val: String, detail: String| {
             let row_card = get_text(self_card_col);
             let row_bank = get_text(other_bank_col);
+            let (extra_clues, extra_fields) = build_extra(&row_card, &row_bank, None);
             let export_row = StandardRow {
                 trade_date: rough_date.clone(),
                 trade_time: rough_time.clone(),
                 direction: String::new(),
                 amount: rough_amount.map(format_cents_plain).unwrap_or_default(),
                 balance: get_text(bal_col),
-                self_card: row_card.clone(),
+                currency: row_currency.clone(),
+                self_card: row_card,
                 counter_account: get_text(other_acct_col),
                 counter_name: get_text(other_name_col),
-                counter_bank: row_bank.clone(),
+                counter_bank: row_bank,
                 bank_ref: get_text(ref_col),
                 summary: get_text(summary_col),
-                extra_clues: build_extra_clues(&row_card, &row_bank, None),
+                extra_clues,
+                extra_fields,
                 orig_sheet: sheet.name.clone(),
                 orig_row: phys_row,
                 orig_page: String::new(),
@@ -423,14 +622,34 @@ pub fn materialize(
             }
         };
 
-        // 若有本方账号列，先检验本方账号单元格安全性；
-        // 若用户确认了「主账号 + 关联卡号」，允许行内账号列取主账号或已确认的关联卡号（兼容把卡号写在「账号」列的银行）。
+        // 检验本方卡号与本方账号单元格，严禁未确认多卡自动合账
         let mut row_self_card = String::new();
         if let Some(cc) = self_card_col {
             match parse_account_cell(row.get(cc)) {
                 Ok(c_val) => {
-                    if effective_owner.is_empty() && !c_val.is_empty() {
-                        effective_owner = c_val.clone();
+                    if !c_val.is_empty() {
+                        seen_non_empty_cards.insert(c_val.clone());
+                        if !effective_owner.is_empty()
+                            && c_val != effective_owner
+                            && !confirmed_cards.contains(&c_val)
+                            && unconfirmed_card_reported.insert(c_val.clone())
+                        {
+                            push_hold(
+                                &mut blocking_holds,
+                                &sheet.name,
+                                phys_row,
+                                "本方卡号",
+                                "UNCONFIRMED_MULTI_CARD",
+                                c_val.clone(),
+                                format!(
+                                    "卡号「{c_val}」未在已确认关联卡号清单中，禁止自动合入主账簿（{effective_owner}）"
+                                ),
+                            );
+                        } else if effective_owner.is_empty()
+                            && analysis.distinct_self_cards.len() <= 1
+                        {
+                            effective_owner = c_val.clone();
+                        }
                     }
                     row_self_card = c_val;
                 }
@@ -448,6 +667,7 @@ pub fn materialize(
         if let Some(sc) = self_acct_col {
             match parse_account_cell(row.get(sc)) {
                 Ok(a) if !a.is_empty() => {
+                    seen_self_accounts.insert(a.clone());
                     if effective_owner.is_empty() {
                         effective_owner = a;
                     } else if a != effective_owner && !confirmed_cards.contains(&a) {
@@ -534,17 +754,13 @@ pub fn materialize(
                 }
                 let (effective_is_in, reversal_tag) = if amt < 0 {
                     if base_is_in {
-                        // 贷方负数：红字冲正，实际账面资金减少（付）
                         (
                             false,
                             Some(format!("贷方负数({})", format_cents_plain(amt))),
                         )
                     } else if has_positive_debit || row_is_reversal_hint {
-                        // 借方负数且同表正常借方为正数（或摘要标明冲正/抹账/红字）：
-                        // 借方红字冲正，实际账面资金回冲增加（收）
                         (true, Some(format!("借方负数({})", format_cents_plain(amt))))
                     } else {
-                        // 全表借方均带负号（支出自带负号的银行格式）
                         (false, None)
                     }
                 } else {
@@ -647,12 +863,23 @@ pub fn materialize(
                 }
                 let is_self =
                     |acct: &str| acct == effective_owner || confirmed_cards.contains(acct);
-                let (base_is_in, other_acct, other_name) =
-                    if is_self(&payer_acct) && !is_self(&payee_acct) {
-                        (false, payee_acct, payee_name)
-                    } else if is_self(&payee_acct) && !is_self(&payer_acct) {
-                        (true, payer_acct, payer_name)
-                    } else if let Some(dc) = dir_col {
+                let (base_is_in, other_acct, other_name) = match (
+                    is_self(&payer_acct),
+                    is_self(&payee_acct),
+                ) {
+                    (true, false) => (false, payee_acct, payee_name),
+                    (false, true) => (true, payer_acct, payer_name),
+                    _ => {
+                        let Some(dc) = dir_col else {
+                            return Err((
+                                    "付款方/收款方",
+                                    "OWNER_MISMATCH_IN_DUAL_PARTY",
+                                    format!("付={payer_acct}, 收={payee_acct}"),
+                                    format!(
+                                        "付款方与收款方均未唯一匹配本方账号（{effective_owner}），无法判定方向"
+                                    ),
+                                ));
+                        };
                         let raw_dir = get_text(Some(dc));
                         let is_in = parse_direction_text(&raw_dir, rules).ok_or((
                             "方向",
@@ -665,16 +892,8 @@ pub fn materialize(
                         } else {
                             (false, payee_acct, payee_name)
                         }
-                    } else {
-                        return Err((
-                            "付款方/收款方",
-                            "OWNER_MISMATCH_IN_DUAL_PARTY",
-                            format!("付={payer_acct}, 收={payee_acct}"),
-                            format!(
-                            "付款方与收款方均未唯一匹配本方账号（{effective_owner}），无法判定方向"
-                        ),
-                        ));
-                    };
+                    }
+                };
                 let (effective_is_in, reversal_tag) = if amt < 0 {
                     (
                         !base_is_in,
@@ -697,7 +916,19 @@ pub fn materialize(
         let (is_in, amount_cents, other_acct, other_name, reversal_tag) = match resolved {
             Ok(v) => v,
             Err((col, code, raw_val, detail)) => {
-                materialized.push(make_quarantine(col, code, raw_val, detail));
+                if code == "UNSUPPORTED_CURRENCY" || code == "AMOUNT_UNIT_MISMATCH" {
+                    push_hold(
+                        &mut blocking_holds,
+                        &sheet.name,
+                        phys_row,
+                        col,
+                        code,
+                        raw_val,
+                        detail,
+                    );
+                } else {
+                    materialized.push(make_quarantine(col, code, raw_val, detail));
+                }
                 continue;
             }
         };
@@ -706,18 +937,31 @@ pub fn materialize(
         let bal_cents = match parse_amount_cell(get_cell(bal_col), plan.amount_unit) {
             Ok(v) => v,
             Err((code, detail)) => {
-                materialized.push(make_quarantine(
-                    "交易后余额",
-                    code,
-                    get_text(bal_col),
-                    detail,
-                ));
+                if code == "UNSUPPORTED_CURRENCY" || code == "AMOUNT_UNIT_MISMATCH" {
+                    push_hold(
+                        &mut blocking_holds,
+                        &sheet.name,
+                        phys_row,
+                        "交易后余额",
+                        code,
+                        get_text(bal_col),
+                        detail,
+                    );
+                } else {
+                    materialized.push(make_quarantine(
+                        "交易后余额",
+                        code,
+                        get_text(bal_col),
+                        detail,
+                    ));
+                }
                 continue;
             }
         };
 
         let other_bank = get_text(other_bank_col);
-        let extra_clues = build_extra_clues(&row_self_card, &other_bank, reversal_tag.as_deref());
+        let (extra_clues, extra_fields) =
+            build_extra(&row_self_card, &other_bank, reversal_tag.as_deref());
 
         materialized.push(MaterializedRow::Valid(StandardRow {
             trade_date: date.format("%Y-%m-%d").to_string(),
@@ -727,6 +971,7 @@ pub fn materialize(
             direction: if is_in { "收".into() } else { "付".into() },
             amount: format_cents_plain(amount_cents),
             balance: bal_cents.map(format_cents_plain).unwrap_or_default(),
+            currency: row_currency,
             self_card: row_self_card,
             counter_account: other_acct,
             counter_name: other_name,
@@ -734,6 +979,7 @@ pub fn materialize(
             bank_ref: get_text(ref_col),
             summary: get_text(summary_col),
             extra_clues,
+            extra_fields,
             orig_sheet: sheet.name.clone(),
             orig_row: phys_row,
             orig_page: String::new(),
@@ -742,7 +988,56 @@ pub fn materialize(
         }));
     }
 
-    if effective_owner.is_empty() {
+    // 4. 全表级混币阻断与未确认多卡合账阻断
+    if seen_currencies.len() > 1 {
+        let currs: Vec<String> = seen_currencies.into_iter().collect();
+        push_hold(
+            &mut blocking_holds,
+            &sheet.name,
+            hdr_phys_row,
+            "币种",
+            "MIXED_CURRENCY",
+            currs.join(" / "),
+            format!(
+                "同一工作表混杂多种币种（{}），禁止合入单币种 CNY 账簿，请先分币种拆分后再导入",
+                currs.join(" / ")
+            ),
+        );
+    }
+    if seen_non_empty_cards.len() > 1 && !plan.confirm_multi_card_merge {
+        let cards: Vec<String> = seen_non_empty_cards.into_iter().collect();
+        push_hold(
+            &mut blocking_holds,
+            &sheet.name,
+            hdr_phys_row,
+            "本方卡号",
+            "UNCONFIRMED_MULTI_CARD",
+            cards.join(" / "),
+            format!(
+                "检测到 {} 张不同卡号（{}），未获人工显式确认前严禁自动合入同一账簿",
+                cards.len(),
+                cards.join(" / ")
+            ),
+        );
+    }
+    if seen_self_accounts.len() > 1 && !plan.confirm_multi_card_merge {
+        let accts: Vec<String> = seen_self_accounts.into_iter().collect();
+        push_hold(
+            &mut blocking_holds,
+            &sheet.name,
+            hdr_phys_row,
+            "本方账号",
+            "UNCONFIRMED_MULTI_CARD",
+            accts.join(" / "),
+            format!(
+                "检测到 {} 个不同本方账号（{}），未获人工显式确认前严禁自动合账",
+                accts.len(),
+                accts.join(" / ")
+            ),
+        );
+    }
+
+    if effective_owner.is_empty() && blocking_holds.is_empty() {
         return Err("未能确定本方账号，请手动填写本方账号后再预检".into());
     }
 
@@ -756,16 +1051,23 @@ pub fn materialize(
         }
     };
 
+    let mapping_fp = analysis.mapping_fingerprint(plan);
+    let mapping_version = format!("map-v1:{mapping_fp}");
+    let extract_version = format!(
+        "trace-importer/{}|map={}|rules_sha={}",
+        analysis.rules_version, mapping_fp, analysis.rules_digest
+    );
+
     let mut meta = BTreeMap::new();
     meta.insert("格式版本".into(), "1".into());
     meta.insert("本方账号".into(), effective_owner);
     meta.insert("本方户名".into(), effective_owner_name);
-    meta.insert("币种".into(), currency);
+    meta.insert("币种".into(), declared_currency);
     meta.insert("金额单位".into(), "元".into());
     meta.insert(
         "来源类型".into(),
         match analysis.workbook.kind {
-            crate::reader::FileKind::Csv => "银行CSV".into(),
+            FileKind::Csv => "银行CSV".into(),
             _ => "银行表格".into(),
         },
     );
@@ -778,10 +1080,7 @@ pub fn materialize(
         },
     );
     meta.insert("原件摘要".into(), analysis.workbook.hash.clone());
-    meta.insert(
-        "提取版本".into(),
-        format!("trace-importer/{}", analysis.rules_version),
-    );
+    meta.insert("提取版本".into(), extract_version);
     meta.insert("查询起日".into(), plan.period_start.trim().to_owned());
     meta.insert("查询止日".into(), plan.period_end.trim().to_owned());
     meta.insert("期初余额".into(), opening_bal_norm);
@@ -793,20 +1092,26 @@ pub fn materialize(
     meta.insert(
         "完整性依据".into(),
         format!(
-            "引导映射确认（{}，表={}，倒序重排={}，排除尾行={}{cards_note}）",
+            "引导映射确认（{}，表={}，倒序重排={}，排除尾行={}，规则摘要={}{cards_note}）",
             analysis.workbook.kind.label(),
             sheet.name,
             if plan.reverse_order { "是" } else { "否" },
-            analysis.excluded_footer_rows.len()
+            analysis.excluded_footer_rows.len(),
+            &analysis.rules_digest[..16],
         ),
     );
 
     Ok(StandardWorkbook {
         original_hash: analysis.workbook.hash.clone(),
         original_name: analysis.workbook.path_name.clone(),
+        source_sheet: sheet.name.clone(),
+        rules_version: analysis.rules_version.clone(),
+        rules_digest: analysis.rules_digest.clone(),
+        mapping_version,
         meta,
         rows: materialized,
-        formula_holds: sheet.formulas.clone(),
+        formula_holds,
+        blocking_holds,
         warnings: analysis.workbook.warnings.clone(),
         excluded_footer_count: analysis.excluded_footer_rows.len(),
     })

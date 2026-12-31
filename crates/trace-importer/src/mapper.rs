@@ -13,7 +13,8 @@ use crate::structure::{
     classify_sheets, detect_footer_rows, detect_header_row, extract_meta_from_rows, merge_meta,
     ExcludedRow, ExtractedMeta, SheetSummary,
 };
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableMode {
@@ -65,6 +66,7 @@ pub struct ColumnMapping {
     pub match_kind: MatchKind,
     pub candidates: Vec<(usize, String)>,
     pub samples: Vec<String>,
+    pub unit_hint: Option<AmountUnit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +89,8 @@ pub struct MappingPlan {
     pub source_id: String,
     pub reverse_order: bool,
     pub amount_unit: AmountUnit,
+    /// 多卡流水是否已获人工显式确认归并到同一主账号账簿；未确认时严禁自动合账。
+    pub confirm_multi_card_merge: bool,
     pub column_overrides: BTreeMap<FieldRole, Option<usize>>,
 }
 
@@ -105,6 +109,8 @@ impl MappingPlan {
 pub struct ImportAnalysis {
     pub is_standard_contract: bool,
     pub rules_version: String,
+    pub rules_digest: String,
+    pub rules_source: String,
     pub rules: RuleBundle,
     pub workbook: RawWorkbook,
     pub sheet_summaries: Vec<SheetSummary>,
@@ -117,10 +123,14 @@ pub struct ImportAnalysis {
     pub blocked_columns: Vec<(usize, String, String)>,
     pub extra_clue_columns: Vec<(usize, String)>,
     pub extracted_meta: ExtractedMeta,
+    /// 开户信息页/表头区预先声明的关联卡号（区别于明细行中临时发现的未确认多卡）
+    pub sheet_declared_cards: Vec<String>,
     pub distinct_self_accounts: Vec<String>,
     pub distinct_self_cards: Vec<String>,
     pub blank_self_card_rows: usize,
+    pub requires_multi_card_confirmation: bool,
     pub distinct_currencies: Vec<String>,
+    pub unit_conflicts: Vec<String>,
     pub mode: TableMode,
     pub mappings: Vec<ColumnMapping>,
     pub conflicts: Vec<MappingConflict>,
@@ -166,8 +176,13 @@ impl ImportAnalysis {
                 (None, None, 0, Vec::new())
             };
         merge_meta(&mut extracted_meta, &global_meta);
+        let sheet_declared_cards: Vec<String> = extracted_meta
+            .owner_cards
+            .iter()
+            .map(|c| c.value.clone())
+            .collect();
 
-        let (mut mappings, conflicts, blocked_columns, detected_amount_unit) =
+        let (mut mappings, conflicts, blocked_columns, detected_amount_unit, unit_conflicts) =
             build_column_mappings(sheet, data_start_idx, &headers, rules);
 
         let date_col = mappings
@@ -327,6 +342,20 @@ impl ImportAnalysis {
             }
         }
 
+        let declared_set: BTreeSet<&str> =
+            sheet_declared_cards.iter().map(String::as_str).collect();
+        let all_cards_declared_under_master = extracted_meta.owner_account.is_some()
+            && !distinct_self_cards.is_empty()
+            && distinct_self_cards.iter().all(|c| {
+                declared_set.contains(c.as_str())
+                    || extracted_meta
+                        .owner_account
+                        .as_ref()
+                        .is_some_and(|m| m.value == *c)
+            });
+        let requires_multi_card_confirmation = distinct_self_accounts.len() > 1
+            || (distinct_self_cards.len() > 1 && !all_cards_declared_under_master);
+
         let mode = detect_table_mode(sheet, data_start_idx, data_end_exclusive, &mappings);
         let detected_reverse_order =
             detect_reverse_order(sheet, data_start_idx, data_end_exclusive, date_col);
@@ -334,6 +363,8 @@ impl ImportAnalysis {
         Self {
             is_standard_contract,
             rules_version: rules.version_tag(),
+            rules_digest: rules.digest().to_owned(),
+            rules_source: rules.source_desc.clone(),
             rules: rules.clone(),
             workbook: wb,
             sheet_summaries,
@@ -346,10 +377,13 @@ impl ImportAnalysis {
             blocked_columns,
             extra_clue_columns,
             extracted_meta,
+            sheet_declared_cards,
             distinct_self_accounts,
             distinct_self_cards,
             blank_self_card_rows,
+            requires_multi_card_confirmation,
             distinct_currencies,
+            unit_conflicts,
             mode,
             mappings,
             conflicts,
@@ -361,19 +395,29 @@ impl ImportAnalysis {
     }
 
     pub fn default_plan(&self) -> MappingPlan {
-        let owner_account = self
-            .extracted_meta
-            .preferred_owner()
-            .map(|m| m.value.clone())
-            .unwrap_or_default();
-        let owner_cards = self
-            .extracted_meta
-            .owner_cards
-            .iter()
-            .filter(|c| c.value != owner_account)
-            .map(|c| c.value.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+        // 若无明确主账号且明细存在多张不同卡号，绝不默认挑第一张卡当作主账号静默合账
+        let owner_account =
+            if self.extracted_meta.owner_account.is_none() && self.distinct_self_cards.len() > 1 {
+                String::new()
+            } else {
+                self.extracted_meta
+                    .preferred_owner()
+                    .map(|m| m.value.clone())
+                    .unwrap_or_default()
+            };
+        // 当检测到未确认多卡时，刻意清空默认「关联卡号」输入框（仅在报告中另列候选卡号），
+        // 避免界面预填后直接点「按映射预检」或「存标准表」绕过多卡显式人工确认。
+        let owner_cards = if self.requires_multi_card_confirmation {
+            String::new()
+        } else {
+            self.extracted_meta
+                .owner_cards
+                .iter()
+                .filter(|c| c.value != owner_account)
+                .map(|c| c.value.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         let owner_name = self
             .extracted_meta
             .owner_name
@@ -416,8 +460,34 @@ impl ImportAnalysis {
             source_id: self.workbook.path_name.clone(),
             reverse_order: self.detected_reverse_order,
             amount_unit: self.detected_amount_unit,
+            confirm_multi_card_merge: !self.requires_multi_card_confirmation,
             column_overrides: BTreeMap::new(),
         }
+    }
+
+    /// 计算本次映射方案的确定性指纹，用于分离“原件摘要 / 工作表 / 解析批次 / 映射版本”。
+    pub fn mapping_fingerprint(&self, plan: &MappingPlan) -> String {
+        let (eff_maps, _, _) = self.effective_mappings(plan);
+        let sheet = &self.workbook.sheets[self.selected_sheet];
+        let mut cards = plan.parsed_cards();
+        cards.sort();
+        cards.dedup();
+        let mut payload = format!(
+            "sheet={}|rev={}|unit={}|owner={}|cards={}|merge={}|",
+            sheet.name,
+            plan.reverse_order,
+            plan.amount_unit.label(),
+            plan.owner_account.trim(),
+            cards.join(","),
+            plan.confirm_multi_card_merge,
+        );
+        for m in &eff_maps {
+            if let Some(c) = m.col_idx {
+                payload.push_str(&format!("{}={};", m.role.code(), c));
+            }
+        }
+        let digest = format!("{:x}", Sha256::digest(payload.as_bytes()));
+        digest[..16].to_owned()
     }
 
     /// 计算应用人工覆盖后的最终列映射与剩余冲突。
@@ -433,6 +503,7 @@ impl ImportAnalysis {
                 match over {
                     Some(c) => {
                         m.header_text = self.headers.get(*c).cloned().unwrap_or_default();
+                        m.unit_hint = normalize_header(&m.header_text).unit_hint;
                         m.match_kind = MatchKind::Manual;
                         m.samples = collect_samples(
                             sheet,
@@ -444,6 +515,7 @@ impl ImportAnalysis {
                     }
                     None => {
                         m.header_text.clear();
+                        m.unit_hint = None;
                         m.match_kind = MatchKind::Unmapped;
                         m.samples.clear();
                     }
@@ -483,8 +555,8 @@ impl ImportAnalysis {
             s.push_str(&format!("CSV 分隔符：{dl}\n"));
         }
         s.push_str(&format!(
-            "规则版本：{}  |  原始文件 SHA-256：{}\n",
-            self.rules_version, self.workbook.hash
+            "规则版本：{}  |  规则来源：{}\n实际规则摘要 (SHA-256)：{}\n原始文件摘要 (SHA-256)：{}\n",
+            self.rules_version, self.rules_source, self.rules_digest, self.workbook.hash
         ));
 
         s.push_str("\n1. 工作表结构扫描：\n");
@@ -610,6 +682,18 @@ impl ImportAnalysis {
                 self.distinct_self_accounts.len(),
                 self.distinct_self_accounts.join(" / ")
             ));
+        }
+        if self.requires_multi_card_confirmation && !plan.confirm_multi_card_merge {
+            s.push_str(&format!(
+                "  ! 多卡合账待确认：检测到 {} 张候选卡号（{}），已清空默认「关联卡号」输入以防预填误合并；若确认归属同一主账号，请核对后显式填入全部关联卡号\n",
+                self.distinct_self_cards.len(),
+                self.distinct_self_cards.join(", ")
+            ));
+        }
+        if !self.unit_conflicts.is_empty() {
+            for uc in &self.unit_conflicts {
+                s.push_str(&format!("  ! 金额单位冲突：{uc}\n"));
+            }
         }
         if self.distinct_currencies.len() > 1 {
             s.push_str(&format!(
@@ -855,6 +939,13 @@ fn collect_samples(
     samples
 }
 
+fn is_money_role(role: FieldRole) -> bool {
+    matches!(
+        role,
+        FieldRole::Amount | FieldRole::IncomeAmount | FieldRole::ExpenseAmount | FieldRole::Balance
+    )
+}
+
 fn build_column_mappings(
     sheet: &RawSheet,
     data_start: usize,
@@ -865,11 +956,12 @@ fn build_column_mappings(
     Vec<MappingConflict>,
     Vec<(usize, String, String)>,
     AmountUnit,
+    Vec<String>,
 ) {
     let mut primary_cands: BTreeMap<FieldRole, Vec<(usize, String)>> = BTreeMap::new();
     let mut fallback_cands: BTreeMap<FieldRole, Vec<(usize, String)>> = BTreeMap::new();
     let mut blocked = Vec::new();
-    let mut detected_unit = AmountUnit::Yuan;
+    let mut col_unit_hints: BTreeMap<usize, AmountUnit> = BTreeMap::new();
 
     let sample_end = sheet.rows.len().min(data_start + 15);
 
@@ -883,9 +975,7 @@ fn build_column_mappings(
             continue;
         }
         if let Some(u) = norm.unit_hint {
-            if u == AmountUnit::TenThousandYuan {
-                detected_unit = AmountUnit::TenThousandYuan;
-            }
+            col_unit_hints.insert(idx, u);
         }
         let hits = match_header_roles(&norm, rules);
         if hits.is_empty() {
@@ -958,6 +1048,7 @@ fn build_column_mappings(
                 match_kind: MatchKind::AutoPrimary,
                 candidates: p,
                 samples,
+                unit_hint: col_unit_hints.get(&col_idx).copied(),
             });
         } else if p.len() > 1 {
             conflicts.push(MappingConflict {
@@ -972,6 +1063,7 @@ fn build_column_mappings(
                 match_kind: MatchKind::Conflict,
                 candidates: p,
                 samples: Vec::new(),
+                unit_hint: None,
             });
         } else if f.len() == 1 {
             let (col_idx, header_text) = f[0].clone();
@@ -983,6 +1075,7 @@ fn build_column_mappings(
                 match_kind: MatchKind::AutoFallback,
                 candidates: f,
                 samples,
+                unit_hint: col_unit_hints.get(&col_idx).copied(),
             });
         } else if f.len() > 1 {
             conflicts.push(MappingConflict {
@@ -997,6 +1090,7 @@ fn build_column_mappings(
                 match_kind: MatchKind::Conflict,
                 candidates: f,
                 samples: Vec::new(),
+                unit_hint: None,
             });
         } else {
             mappings.push(ColumnMapping {
@@ -1006,11 +1100,42 @@ fn build_column_mappings(
                 match_kind: MatchKind::Unmapped,
                 candidates: Vec::new(),
                 samples: Vec::new(),
+                unit_hint: None,
             });
         }
     }
 
-    (mappings, conflicts, blocked, detected_unit)
+    // 检查所有金额/余额列头标注的金额单位是否一致（禁止元与万元混用）
+    let mut money_units: Vec<(String, AmountUnit)> = Vec::new();
+    for m in &mappings {
+        if is_money_role(m.role) {
+            if let Some(u) = m.unit_hint {
+                money_units.push((m.header_text.clone(), u));
+            }
+        }
+    }
+    let has_yuan = money_units.iter().any(|(_, u)| *u == AmountUnit::Yuan);
+    let has_wan = money_units
+        .iter()
+        .any(|(_, u)| *u == AmountUnit::TenThousandYuan);
+    let mut unit_conflicts = Vec::new();
+    let detected_unit = if has_yuan && has_wan {
+        let desc: Vec<String> = money_units
+            .iter()
+            .map(|(h, u)| format!("「{h}」={}", u.label()))
+            .collect();
+        unit_conflicts.push(format!(
+            "同一表内金额/余额列存在不一致单位（{}），禁止静默折算",
+            desc.join(" vs ")
+        ));
+        AmountUnit::Yuan
+    } else if has_wan {
+        AmountUnit::TenThousandYuan
+    } else {
+        AmountUnit::Yuan
+    };
+
+    (mappings, conflicts, blocked, detected_unit, unit_conflicts)
 }
 
 fn detect_table_mode(

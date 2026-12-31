@@ -3,10 +3,13 @@
 //! - `rules/account-rules.toml`：个人/对公户及开户信息页（Sheet1 / 前置抬头）字段规则。
 //!
 //! 默认使用编译期 `include_str!` 内置规则（零外部文件依赖，单机离线即开即用）；
-//! 同时支持通过 `RuleBundle::load_from_dir` 或环境变量 `SHENQIANQIAN_RULES_DIR` 热加载外部更新的 TOML 规则文件。
+//! 当配置环境变量 `SHENQIANQIAN_RULES_DIR` 时，通过 `RuleBundle::active_checked()` 严格加载外部规则：
+//! - 外部目录不存在、不含规则文件或 TOML 语法/字段错误时**必须显式报错**，严禁静默回退到内置规则；
+//! - 同时计算并记录实际生效规则文件的 SHA-256 摘要，供导入预检与数据库批次持久留痕。
 
 use crate::schema::FieldRole;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::OnceLock;
@@ -160,6 +163,10 @@ pub enum AccountKeyKind {
 pub struct RuleBundle {
     pub ledger: LedgerRules,
     pub account: AccountRules,
+    pub ledger_sha256: String,
+    pub account_sha256: String,
+    pub bundle_digest: String,
+    pub source_desc: String,
     pub(crate) blocked_map: BTreeMap<String, String>,
     pub(crate) field_primary: BTreeMap<FieldRole, BTreeSet<String>>,
     pub(crate) field_fallback: BTreeMap<FieldRole, BTreeSet<String>>,
@@ -181,49 +188,86 @@ pub(crate) fn norm_rule_key(s: &str) -> String {
         .collect()
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 impl RuleBundle {
     /// 获取编译期内置的双 TOML 规则集（`ledger-rules.toml` + `account-rules.toml`）。
     pub fn builtin() -> &'static Self {
         static BUILTIN: OnceLock<RuleBundle> = OnceLock::new();
         BUILTIN.get_or_init(|| {
-            Self::from_toml_strs(BUILTIN_LEDGER_TOML, BUILTIN_ACCOUNT_TOML)
-                .expect("内置 ledger-rules.toml / account-rules.toml 语法必须有效")
+            let mut b = Self::from_toml_strs(BUILTIN_LEDGER_TOML, BUILTIN_ACCOUNT_TOML)
+                .expect("内置 ledger-rules.toml / account-rules.toml 语法必须有效");
+            b.source_desc = "内置规则".into();
+            b
         })
     }
 
-    /// 获取当前生效规则集：若设置了环境变量 `SHENQIANQIAN_RULES_DIR` 且目录含有效规则文件则热加载，否则使用内置规则。
-    pub fn active() -> Self {
-        if let Ok(dir) = std::env::var("SHENQIANQIAN_RULES_DIR") {
-            let trimmed = dir.trim();
-            if !trimmed.is_empty() {
-                if let Ok(loaded) = Self::load_from_dir(Path::new(trimmed)) {
-                    return loaded;
+    /// 严格获取当前生效规则集：
+    /// - 未设置 `SHENQIANQIAN_RULES_DIR`（或为空）时返回内置规则；
+    /// - 若设置了 `SHENQIANQIAN_RULES_DIR`，则强制校验目录、文件存在性与 TOML 语法，
+    ///   任何错误均显式返回 `Err`，绝不静默回退到内置规则。
+    pub fn active_checked() -> Result<Self, String> {
+        match std::env::var("SHENQIANQIAN_RULES_DIR") {
+            Ok(dir) => {
+                let trimmed = dir.trim();
+                if trimmed.is_empty() {
+                    return Ok(Self::builtin().clone());
                 }
+                Self::load_from_dir(Path::new(trimmed)).map_err(|e| {
+                    format!("外部规则目录 SHENQIANQIAN_RULES_DIR 加载失败（已阻止静默回退）：{e}")
+                })
             }
+            Err(_) => Ok(Self::builtin().clone()),
         }
-        Self::builtin().clone()
     }
 
-    /// 从外部目录加载 `ledger-rules.toml` 与/或 `account-rules.toml`（任一文件缺失时自动回退到内置版本）。
+    /// 兼容调用方：未配置外部规则或外部规则有效时返回生效规则，外部规则出错时请优先使用 `active_checked()`。
+    pub fn active() -> Self {
+        Self::active_checked().unwrap_or_else(|_| Self::builtin().clone())
+    }
+
+    /// 从外部目录加载 `ledger-rules.toml` 与/或 `account-rules.toml`。
+    /// 目录不存在、或目录下两份规则文件均缺失、或任一文件语法错误时明确报错。
     pub fn load_from_dir(dir: &Path) -> Result<Self, String> {
+        if !dir.exists() || !dir.is_dir() {
+            return Err(format!("规则目录不存在或不是目录：{}", dir.display()));
+        }
         let ledger_path = dir.join("ledger-rules.toml");
         let account_path = dir.join("account-rules.toml");
-        let ledger_str = if ledger_path.exists() {
+        let has_ledger = ledger_path.exists();
+        let has_account = account_path.exists();
+        if !has_ledger && !has_account {
+            return Err(format!(
+                "目录 {} 中未找到 ledger-rules.toml 或 account-rules.toml",
+                dir.display()
+            ));
+        }
+        let ledger_str = if has_ledger {
             std::fs::read_to_string(&ledger_path)
                 .map_err(|e| format!("读取 {} 失败：{e}", ledger_path.display()))?
         } else {
             BUILTIN_LEDGER_TOML.to_owned()
         };
-        let account_str = if account_path.exists() {
+        let account_str = if has_account {
             std::fs::read_to_string(&account_path)
                 .map_err(|e| format!("读取 {} 失败：{e}", account_path.display()))?
         } else {
             BUILTIN_ACCOUNT_TOML.to_owned()
         };
-        Self::from_toml_strs(&ledger_str, &account_str)
+        let mut bundle = Self::from_toml_strs(&ledger_str, &account_str)?;
+        let detail = match (has_ledger, has_account) {
+            (true, true) => "ledger+account",
+            (true, false) => "ledger(外部)+account(内置)",
+            (false, true) => "ledger(内置)+account(外部)",
+            (false, false) => unreachable!(),
+        };
+        bundle.source_desc = format!("外部目录({})[{detail}]", dir.display());
+        Ok(bundle)
     }
 
-    /// 从两段 TOML 文本编译规则集，并做完整性校验。
+    /// 从两段 TOML 文本编译规则集，计算实际 SHA-256 摘要，并做完整性校验。
     pub fn from_toml_strs(ledger_toml: &str, account_toml: &str) -> Result<Self, String> {
         let ledger: LedgerRules =
             toml::from_str(ledger_toml).map_err(|e| format!("解析 ledger-rules.toml 失败：{e}"))?;
@@ -235,6 +279,10 @@ impl RuleBundle {
         if account.version.trim().is_empty() {
             return Err("account-rules.toml 缺少非空 version".into());
         }
+
+        let ledger_sha256 = sha256_hex(ledger_toml.as_bytes());
+        let account_sha256 = sha256_hex(account_toml.as_bytes());
+        let bundle_digest = sha256_hex(format!("{ledger_sha256}:{account_sha256}").as_bytes());
 
         let mut blocked_map = BTreeMap::new();
         for b in &ledger.blocked {
@@ -320,6 +368,10 @@ impl RuleBundle {
         Ok(Self {
             ledger,
             account,
+            ledger_sha256,
+            account_sha256,
+            bundle_digest,
+            source_desc: "自定义TOML文本".into(),
             blocked_map,
             field_primary,
             field_fallback,
@@ -335,6 +387,10 @@ impl RuleBundle {
             "ledger:{}|account:{}",
             self.ledger.version, self.account.version
         )
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.bundle_digest
     }
 
     pub fn lookup_account_key(&self, raw_key: &str) -> Option<AccountKeyKind> {

@@ -233,6 +233,39 @@ fn external_dual_toml_rules_dir_adapts_brand_new_bank_without_code_changes() {
     );
     let std_wb = materialize(&analysis, &plan).unwrap();
     assert_eq!(std_wb.rows.len(), 1);
+    assert_eq!(std_wb.rules_digest, loaded.digest());
+    assert_ne!(loaded.digest(), RuleBundle::builtin().digest());
+    assert!(std_wb.meta["提取版本"].contains(loaded.digest()));
+
+    // P2.6 ⑥ 反例：外部规则目录缺失、空目录、语法损坏均必须显式报错，严禁静默回退内置规则
+    let missing_dir = dir.join("definitely-not-exists");
+    let err_missing = RuleBundle::load_from_dir(&missing_dir).unwrap_err();
+    assert!(err_missing.contains("不存在"));
+
+    let empty_dir = std::env::temp_dir().join(format!("sqq-empty-rules-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&empty_dir);
+    let err_empty = RuleBundle::load_from_dir(&empty_dir).unwrap_err();
+    assert!(err_empty.contains("未找到"));
+
+    let broken_dir = std::env::temp_dir().join(format!("sqq-broken-rules-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&broken_dir);
+    std::fs::write(
+        broken_dir.join("ledger-rules.toml"),
+        "version = [broken toml",
+    )
+    .unwrap();
+    let err_broken = RuleBundle::load_from_dir(&broken_dir).unwrap_err();
+    assert!(err_broken.contains("解析 ledger-rules.toml 失败"));
+
+    // 验证 SHENQIANQIAN_RULES_DIR 指向损坏目录时 analyze_file() 与 active_checked() 显式报错而非静默回退
+    std::env::set_var("SHENQIANQIAN_RULES_DIR", &broken_dir);
+    let env_err = trace_importer::analyze_file(&csv_path, None)
+        .err()
+        .expect("外部规则损坏时必须显式报错");
+    assert!(env_err.contains("SHENQIANQIAN_RULES_DIR"));
+    std::env::remove_var("SHENQIANQIAN_RULES_DIR");
 
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&empty_dir);
+    let _ = std::fs::remove_dir_all(&broken_dir);
 }

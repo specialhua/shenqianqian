@@ -269,11 +269,39 @@ pub fn parse_decimal_cents_text(
             "金额为科学计数法文本，疑似精度已丢失".into(),
         ));
     }
+    let upper = trimmed.to_ascii_uppercase();
+    for foreign in [
+        "USD", "HKD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "SGD", "美元", "港币", "港元",
+        "欧元", "英镑", "日元", "$", "€", "£",
+    ] {
+        if upper.contains(foreign) {
+            return Err((
+                "UNSUPPORTED_CURRENCY",
+                format!("金额含非人民币币种标识（{foreign}），首版仅支持 CNY：{trimmed}"),
+            ));
+        }
+    }
+    match unit {
+        AmountUnit::Yuan if trimmed.contains('万') => {
+            return Err((
+                "AMOUNT_UNIT_MISMATCH",
+                format!("单元格含「万」单位，与当前「元」口径不一致：{trimmed}"),
+            ));
+        }
+        AmountUnit::TenThousandYuan if trimmed.contains('元') && !trimmed.contains("万元") => {
+            return Err((
+                "AMOUNT_UNIT_MISMATCH",
+                format!("单元格含「元」单位，与当前「万元」口径不一致：{trimmed}"),
+            ));
+        }
+        _ => {}
+    }
     let cleaned = trimmed
         .replace([',', '，', ' ', '\t', '\u{3000}'], "")
         .replace("RMB", "")
         .replace("CNY", "")
-        .replace(['¥', '￥', '元'], "");
+        .replace("万元", "")
+        .replace(['¥', '￥', '元', '万'], "");
     if cleaned.is_empty() || cleaned == "-" || cleaned == "--" {
         return Err(("EMPTY_AMOUNT", "金额为空或占位符".into()));
     }
@@ -304,11 +332,14 @@ pub fn parse_decimal_cents_text(
         AmountUnit::TenThousandYuan => 6usize,
     };
 
-    // 检查小数位是否超出到分精度（超出部分非零则拒绝，避免静默四舍五入）
+    // 检查小数位是否超出到分精度（超出部分非零则明确拒绝，严禁静默四舍五入）
     if frac_part.len() > target_frac_digits
         && frac_part[target_frac_digits..].bytes().any(|b| b != b'0')
     {
-        return Err(("INVALID_AMOUNT", format!("金额小数精度超过分：{trimmed}")));
+        return Err((
+            "SUB_CENT_PRECISION",
+            format!("金额小数精度超过分（禁止四舍五入）：{trimmed}"),
+        ));
     }
 
     let scale: i128 = match unit {
@@ -369,12 +400,27 @@ pub fn parse_amount_cell(
             if !f.is_finite() || f.abs() >= 1e13 {
                 return Err(("INVALID_AMOUNT", format!("浮点金额无效或过大：{f}")));
             }
-            let prec = match unit {
-                AmountUnit::Yuan => 2,
-                AmountUnit::TenThousandYuan => 6,
+            let exact_str = f.to_string();
+            if !is_scientific_notation(&exact_str) {
+                // 使用 Rust Ryū 最短精确十进制表示直接校验，杜绝 format!("{:.2}") 静默四舍五入吞掉超分精度
+                return parse_decimal_cents_text(&exact_str, unit).map(Some);
+            }
+            let scale_f = match unit {
+                AmountUnit::Yuan => 100.0_f64,
+                AmountUnit::TenThousandYuan => 1_000_000.0_f64,
             };
-            let formatted = format!("{f:.prec$}");
-            parse_decimal_cents_text(&formatted, unit).map(Some)
+            let scaled = *f * scale_f;
+            let rounded = scaled.round();
+            if (scaled - rounded).abs() > 1e-6 {
+                return Err((
+                    "SUB_CENT_PRECISION",
+                    format!("浮点金额小数精度超过分（禁止四舍五入）：{f}"),
+                ));
+            }
+            if rounded < (i64::MIN as f64) || rounded > (i64::MAX as f64) {
+                return Err(("INVALID_AMOUNT", format!("金额超出 i64 范围：{f}")));
+            }
+            Ok(Some(rounded as i64))
         }
         _ => Err(("INVALID_AMOUNT", "金额单元格类型无效".into())),
     }

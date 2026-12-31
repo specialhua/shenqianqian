@@ -56,6 +56,7 @@ install -d \
     "$ROOT/usr/share/applications" \
     "$ROOT/usr/share/$NAME/fixtures" \
     "$ROOT/usr/share/$NAME/fixtures/raw" \
+    "$ROOT/usr/share/$NAME/rules" \
     "$ROOT/usr/share/$NAME/fonts" \
     "$ROOT/usr/share/doc/$NAME"
 
@@ -67,6 +68,8 @@ install -m 644 fixtures/A.xlsx fixtures/B.xlsx fixtures/bad.xlsx fixtures/double
     "$ROOT/usr/share/$NAME/fixtures/"
 install -m 644 fixtures/raw/bank_multisheet.xlsx fixtures/raw/bank_gbk.csv \
     "$ROOT/usr/share/$NAME/fixtures/raw/"
+install -m 644 crates/trace-importer/rules/ledger-rules.toml crates/trace-importer/rules/account-rules.toml \
+    "$ROOT/usr/share/$NAME/rules/"
 install -m 644 fonts/TraceSampleSC.ttf "$ROOT/usr/share/$NAME/fonts/TraceSampleSC.ttf"
 install -m 644 fonts/OFL.txt "$ROOT/usr/share/doc/$NAME/OFL-fonts.txt"
 install -m 644 README.md "$ROOT/usr/share/doc/$NAME/README.md"

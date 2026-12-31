@@ -3952,7 +3952,9 @@ dependencies = [
  "chrono",
  "encoding_rs",
  "rust_xlsxwriter",
+ "serde",
  "sha2",
+ "toml",
 ]
 
 [[package]]

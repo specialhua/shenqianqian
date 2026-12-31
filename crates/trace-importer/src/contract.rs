@@ -6,7 +6,7 @@ use crate::normalize::{
     format_cents_plain, parse_account_cell, parse_amount_cell, parse_date_time_cell,
 };
 use crate::reader::{col_letter, CellVal, FormulaCell};
-use crate::schema::{normalize_currency, parse_direction_text, FieldRole, RULES_VERSION};
+use crate::schema::{is_reversal_text, normalize_currency, parse_direction_text, FieldRole};
 use rust_xlsxwriter::{Color, Format, Workbook};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -277,6 +277,8 @@ pub fn materialize(
         .get(analysis.data_start_idx..analysis.data_end_exclusive)
         .unwrap_or(&[]);
 
+    let rules = &analysis.rules;
+
     // 预先探测单账户方向模式下，全表「借/付」行的正负号习惯：
     // - 绝大多数银行正常借方金额为正数，负数为红字冲正（借方 -5000 表示资金回冲 +5000）；
     // - 少数银行习惯全表支出全部带负号（此时全表不存在正数借方行）。
@@ -286,7 +288,7 @@ pub fn materialize(
                 .and_then(|c| row.get(c))
                 .map(CellVal::display_text)
                 .unwrap_or_default();
-            if parse_direction_text(&dir_txt) == Some(false) {
+            if parse_direction_text(&dir_txt, rules) == Some(false) {
                 amt_col
                     .and_then(|c| {
                         parse_amount_cell(row.get(c), plan.amount_unit)
@@ -499,11 +501,11 @@ pub fn materialize(
             };
 
         let row_summary_text = get_text(summary_col);
-        let row_is_reversal_hint = is_reversal_text(&row_summary_text)
+        let row_is_reversal_hint = is_reversal_text(&row_summary_text, rules)
             || active_extra_cols.iter().any(|(c_idx, _)| {
                 row.get(*c_idx)
                     .map(CellVal::display_text)
-                    .is_some_and(|t| is_reversal_text(&t))
+                    .is_some_and(|t| is_reversal_text(&t, rules))
             });
 
         // 2. 按模式解析方向、金额、对手账号/户名与可选红字冲正标记
@@ -513,7 +515,7 @@ pub fn materialize(
         > = match mode {
             TableMode::SingleAccountDirection => (|| {
                 let raw_dir = get_text(dir_col);
-                let base_is_in = parse_direction_text(&raw_dir).ok_or((
+                let base_is_in = parse_direction_text(&raw_dir, rules).ok_or((
                     "方向",
                     "INVALID_DIRECTION",
                     raw_dir.clone(),
@@ -652,7 +654,7 @@ pub fn materialize(
                         (true, payer_acct, payer_name)
                     } else if let Some(dc) = dir_col {
                         let raw_dir = get_text(Some(dc));
-                        let is_in = parse_direction_text(&raw_dir).ok_or((
+                        let is_in = parse_direction_text(&raw_dir, rules).ok_or((
                             "方向",
                             "OWNER_MISMATCH_IN_DUAL_PARTY",
                             format!("付={payer_acct}, 收={payee_acct}"),
@@ -776,7 +778,10 @@ pub fn materialize(
         },
     );
     meta.insert("原件摘要".into(), analysis.workbook.hash.clone());
-    meta.insert("提取版本".into(), format!("trace-importer/{RULES_VERSION}"));
+    meta.insert(
+        "提取版本".into(),
+        format!("trace-importer/{}", analysis.rules_version),
+    );
     meta.insert("查询起日".into(), plan.period_start.trim().to_owned());
     meta.insert("查询止日".into(), plan.period_end.trim().to_owned());
     meta.insert("期初余额".into(), opening_bal_norm);
@@ -805,12 +810,6 @@ pub fn materialize(
         warnings: analysis.workbook.warnings.clone(),
         excluded_footer_count: analysis.excluded_footer_rows.len(),
     })
-}
-
-fn is_reversal_text(s: &str) -> bool {
-    ["冲正", "抹账", "抹帐", "红字", "冲销", "反交易"]
-        .iter()
-        .any(|k| s.contains(k))
 }
 
 fn make_raw_line(row: &[CellVal], headers: &[String]) -> String {

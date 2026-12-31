@@ -71,7 +71,7 @@ sh check.sh
 ## 目录
 
 - crates/trace-core：金额、镜像、边、路径、布局、区间。
-- crates/trace-importer：独立电子流水读取与引导映射（XLSX / XLS / CSV、多 Sheet 发现、前置抬头提取、版本化表头规则库 `import-rules-v1` 与标准合同 v1 导出）。
+- crates/trace-importer：独立电子流水读取与引导映射（XLSX / XLS / CSV、多 Sheet 发现、双声明式规则库 `rules/ledger-rules.toml` + `rules/account-rules.toml` 支持内置与 `SHENQIANQIAN_RULES_DIR` 外置热加载、脱敏银行表头回归库 `tests/bank_profiles/` 与标准合同 v1 导出）。
 - crates/trace-store：标准合同校验、SQLCipher、命令行、回归和样例生成器。
 - crates/trace-desktop：Slint 界面、后台单写线程和 CPU 连线层。
 - fixtures：标准空表及合成用例；`fixtures/raw/` 下含合成多 Sheet 银行表与 GB18030 CSV 测试样例；`legacy` 下两份保留原 ZIP 的输入。

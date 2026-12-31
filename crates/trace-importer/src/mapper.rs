@@ -4,9 +4,10 @@ use crate::normalize::{
     looks_like_date_value, looks_like_pure_time_value, parse_amount_cell, parse_date_time_cell,
 };
 use crate::reader::{col_letter, CellVal, RawSheet, RawWorkbook};
+use crate::rules::RuleBundle;
 use crate::schema::{
     blocked_header_reason, is_extra_clue_header, match_header_roles, normalize_currency,
-    normalize_header, AmountUnit, FieldRole, RuleTier, RULES_VERSION,
+    normalize_header, AmountUnit, FieldRole, RuleTier,
 };
 use crate::structure::{
     classify_sheets, detect_footer_rows, detect_header_row, extract_meta_from_rows, merge_meta,
@@ -104,6 +105,7 @@ impl MappingPlan {
 pub struct ImportAnalysis {
     pub is_standard_contract: bool,
     pub rules_version: String,
+    pub rules: RuleBundle,
     pub workbook: RawWorkbook,
     pub sheet_summaries: Vec<SheetSummary>,
     pub selected_sheet: usize,
@@ -130,21 +132,29 @@ pub struct ImportAnalysis {
 
 impl ImportAnalysis {
     pub fn analyze_workbook(wb: RawWorkbook, sheet_override: Option<usize>) -> Self {
+        Self::analyze_workbook_with_rules(wb, sheet_override, &RuleBundle::active())
+    }
+
+    pub fn analyze_workbook_with_rules(
+        wb: RawWorkbook,
+        sheet_override: Option<usize>,
+        rules: &RuleBundle,
+    ) -> Self {
         let is_standard_contract = wb.is_standard_contract_v1();
-        let (sheet_summaries, recommended_sheet, global_meta) = classify_sheets(&wb);
+        let (sheet_summaries, recommended_sheet, global_meta) = classify_sheets(&wb, rules);
         let selected_sheet = sheet_override
             .filter(|&i| i < wb.sheets.len())
             .unwrap_or(recommended_sheet);
 
         let sheet = &wb.sheets[selected_sheet];
-        let detected = detect_header_row(sheet);
+        let detected = detect_header_row(sheet, rules);
 
         let mut extracted_meta = ExtractedMeta::default();
         // 先采纳选中流水页表头之前的抬头区信息，再由开户信息页补全缺失项
         let (header_row_idx, group_header_row_idx, data_start_idx, headers) =
             if let Some(d) = detected {
                 let preamble_end = d.group_row_idx.unwrap_or(d.header_row_idx);
-                extract_meta_from_rows(sheet, preamble_end, &mut extracted_meta);
+                extract_meta_from_rows(sheet, preamble_end, &mut extracted_meta, rules);
                 (
                     Some(d.header_row_idx),
                     d.group_row_idx,
@@ -152,20 +162,20 @@ impl ImportAnalysis {
                     d.headers,
                 )
             } else {
-                extract_meta_from_rows(sheet, sheet.rows.len().min(30), &mut extracted_meta);
+                extract_meta_from_rows(sheet, sheet.rows.len().min(30), &mut extracted_meta, rules);
                 (None, None, 0, Vec::new())
             };
         merge_meta(&mut extracted_meta, &global_meta);
 
         let (mut mappings, conflicts, blocked_columns, detected_amount_unit) =
-            build_column_mappings(sheet, data_start_idx, &headers);
+            build_column_mappings(sheet, data_start_idx, &headers, rules);
 
         let date_col = mappings
             .iter()
             .find(|m| m.role == FieldRole::TradeDate)
             .and_then(|m| m.col_idx);
         let (data_end_exclusive, excluded_footer_rows) = if header_row_idx.is_some() {
-            detect_footer_rows(sheet, data_start_idx, date_col)
+            detect_footer_rows(sheet, data_start_idx, date_col, rules)
         } else {
             (sheet.rows.len(), Vec::new())
         };
@@ -312,7 +322,7 @@ impl ImportAnalysis {
                 continue;
             }
             let norm = normalize_header(h);
-            if is_extra_clue_header(&norm) {
+            if is_extra_clue_header(&norm, rules) {
                 extra_clue_columns.push((idx, h.clone()));
             }
         }
@@ -323,7 +333,8 @@ impl ImportAnalysis {
 
         Self {
             is_standard_contract,
-            rules_version: RULES_VERSION.to_owned(),
+            rules_version: rules.version_tag(),
+            rules: rules.clone(),
             workbook: wb,
             sheet_summaries,
             selected_sheet,
@@ -564,6 +575,30 @@ impl ImportAnalysis {
             s.push_str(&format!(
                 "  - {id_kind}(仅核验脱敏展示)：{}  [来源：{}]\n",
                 id_masked.value, id_masked.source
+            ));
+        }
+        if let Some(phone) = &self.extracted_meta.phone_masked {
+            s.push_str(&format!(
+                "  - 联系电话(仅核验脱敏展示)：{}  [来源：{}]\n",
+                phone.value, phone.source
+            ));
+        }
+        if let Some(at) = &self.extracted_meta.account_type {
+            s.push_str(&format!(
+                "  - 账户类型：{}  [来源：{}]\n",
+                at.value, at.source
+            ));
+        }
+        if let Some(st) = &self.extracted_meta.account_status {
+            s.push_str(&format!(
+                "  - 账户状态：{}  [来源：{}]\n",
+                st.value, st.source
+            ));
+        }
+        if let Some(od) = &self.extracted_meta.open_date {
+            s.push_str(&format!(
+                "  - 开户日期：{}  [来源：{}]\n",
+                od.value, od.source
             ));
         }
         for note in &self.extracted_meta.notes {
@@ -824,6 +859,7 @@ fn build_column_mappings(
     sheet: &RawSheet,
     data_start: usize,
     headers: &[String],
+    rules: &RuleBundle,
 ) -> (
     Vec<ColumnMapping>,
     Vec<MappingConflict>,
@@ -842,7 +878,7 @@ fn build_column_mappings(
             continue;
         }
         let norm = normalize_header(h);
-        if let Some(reason) = blocked_header_reason(&norm) {
+        if let Some(reason) = blocked_header_reason(&norm, rules) {
             blocked.push((idx, h.clone(), reason.to_owned()));
             continue;
         }
@@ -851,7 +887,7 @@ fn build_column_mappings(
                 detected_unit = AmountUnit::TenThousandYuan;
             }
         }
-        let hits = match_header_roles(&norm);
+        let hits = match_header_roles(&norm, rules);
         if hits.is_empty() {
             continue;
         }

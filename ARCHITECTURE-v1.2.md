@@ -17,7 +17,7 @@
 | 部位 | ZIP 中已实现 | 仍需完成 |
 |---|---|---|
 | M0 · crates/trace-desktop/src/main.rs | Slint 1.12.1、winit-software、UOS XWayland 优先选型、随包中文字体、CPU 连线与箭头、可点节点和金额、证据区、P0 环境诊断与只读隔离副本校验、`uos20_arm64.deb` 打包；已在麒麟 990 UOS 20 Pro（glibc 2.28，125% 缩放）实测启动、中文字形、fcitx 中文候选框跟随、镜像逐笔确认、SQLCipher 4.6.1 加密自检、跨进程回归与 P1 持久加密库全流程通过（详见 docs/p0-uos-verification.md） | 第二台 UOS 异机副本恢复、100/300 节点帧时待实测 |
-| M1 · crates/trace-importer 与 crates/trace-store/src/import.rs | **独立导入模块 `trace-importer`（P2.5）**：统一读取 `.xlsx` / `.xls` / `UTF-8 & GB18030 CSV`、多 Sheet 角色识别（Sheet1 开户信息自动关联 Sheet2 流水，含 `借记卡主账户账号` 优先为主账号、原 `账号`/`交易卡号` 拆分为 `SelfCard` 关联卡号，证件号脱敏展示）、跳过前置抬头与双层分组表头、尾部合计行显式排除、版本化独立词表 `import-rules-v1`（支持单账户方向/借贷分列/有符号金额及双端收付模式，主动拦截 `可用余额`/`起息日`/`查询账号`，同级冲突阻断待选，并自动保留对方行名/交易渠道/扩充备注/商户/第三方订单号/IP/MAC/柜员号等扩展审计线索）、倒序流水可选逆序重排并保留原表原行、人工核对主账号/户名/关联卡号后内存直检或导出标准合同 v1 XLSX；**标准表底座 `trace-store/src/import.rs`（P2）**：调列、来源与日期检查、金额/方向与相邻余额勾稽（余额断点输出前值/预期/实值/差额）、19 位前导零文本账号保留、数值长账号与文本科学计数法拦截、同日缺时保留日精度、公式单元格定位、全批暂缓与逐行隔离待核（含未核 OCR）分离、SHA-256 去重与导入前结构化预检摘要 | 真实多银行样本持续扩充规则词表、P4 账号-卡号档案表落库、来源真实性及完整性核实 |
+| M1 · crates/trace-importer 与 crates/trace-store/src/import.rs | **独立导入模块 `trace-importer`（P2.5）**：统一读取 `.xlsx` / `.xls` / `UTF-8 & GB18030 CSV`、**双声明式 TOML 规则库**（`rules/ledger-rules.toml` 维护流水表头/方向/冲正/扩展线索/红线拦截/双层表头与尾行，`rules/account-rules.toml` 维护个人与对公户开户档案含主账号/卡号/证件号/手机号/客户编号/账户类型等，编译期内置并支持 `SHENQIANQIAN_RULES_DIR` 外置热加载，配套 `tests/bank_profiles/*.toml` 脱敏银行全量回归）、多 Sheet 角色识别（Sheet1 开户信息自动关联 Sheet2 流水，含 `借记卡主账户账号` 优先为主账号、原 `账号`/`交易卡号` 拆分为 `SelfCard` 关联卡号，保留空卡号账户级流水标记、证件号与手机号脱敏展示）、红字冲正负数金额余额勾稽、倒序流水可选逆序重排并保留原表原行、人工核对主账号/户名/关联卡号后内存直检或导出标准合同 v1 XLSX；**标准表底座 `trace-store/src/import.rs`（P2）**：调列、来源与日期检查、金额/方向与相邻余额勾稽（余额断点输出前值/预期/实值/差额）、19 位前导零文本账号保留、数值长账号与文本科学计数法拦截、同日缺时保留日精度、公式单元格定位、全批暂缓与逐行隔离待核（含未核 OCR）分离、SHA-256 去重与导入前结构化预检摘要 | 真实多银行样本持续扩充两套 TOML 规则、P4 人员库与账号-卡号档案表落库、来源真实性及完整性核实 |
 | M1/M2 · crates/trace-core/src/lib.rs | cents、mirrors、classify_pair、find_candidates、resolve_events、project、total、layout。按 `(币种, 付款方, 收款方, 金额)` 分桶索引 + 日期范围缩小集合，支持双方镜像与跨批同方重报、多候选并列（严禁按文件顺序抢占，已证明真实双笔不压缩）、确认/标为不同笔/撤销（保存理由）。petgraph 分层 | 手续费差额建模、身份有效期、复杂回流避让。超过 20 节点停止绘图，当前样例布局不保证复杂图可读 |
 | M2/M3 · crates/trace-store/src/lib.rs、src/bin/ledger.rs 与 trace-desktop/src/worker.rs | rusqlite 0.37 + bundled-sqlcipher（UOS 交叉编译启用 vendored-openssl），库结构 v1 兼容增量表（`quarantine` 隔离待核表、`review_decisions` 复核理由表，均 `CREATE TABLE IF NOT EXISTS` 兼容已有 v1 库）；桌面端已接入新建/解锁加密库、导入预检/隔离查看、后台单写线程 `(db_id, revision, seq)`、多候选复核窗口（任选/不同笔/撤销/理由）、锚点任务与批次删除，已验证与 ledger 输出逐字一致 | 一个测试库只有一个范围。缺少项目隔离、版本化迁移、任务编辑、结果快照差异和画布持久化。删批次会清空运行摘要 |
 | M4 · trace-core | forward 从观察锚点按时序找候选事件，限制 1 至 8 跳。bounds 计算单次支出区间，含小整数穷举测试 | 未做逐跳天数、完整账簿区间回放、缺口报告、全路径列举或金额归属界面 |
@@ -269,7 +269,10 @@ M1 合成数据沿用之前的事实，另按第 3 节制成统一格式。6 月
 
 #### P2.5｜独立电子流水导入模块（trace-importer）
 
-新建独立 crate `crates/trace-importer` 维护 `.xlsx` / `.xls` / `UTF-8 & GB18030 CSV` 读取、多 Sheet 角色分类（如 Sheet1 开户信息自动关联 Sheet2 流水）、跳过前置抬头与双层分组表头、显式排除尾部合计行、版本化表头规则库（`import-rules-v1`）与人工确认后归一为标准合同 v1（支持直接内存预检入库或另存标准合同 `.xlsx` 留底）。严禁静默猜列落库。
+新建独立 crate `crates/trace-importer` 维护 `.xlsx` / `.xls` / `UTF-8 & GB18030 CSV` 读取，由**两套独立声明式 TOML 规则库**驱动（编译期内置 + 支持 `SHENQIANQIAN_RULES_DIR` 外置热加载，便于后续直接向 AI 提供脱敏表头增量维护）：
+- `rules/ledger-rules.toml`：流水表头归一、方向/冲正、扩展审计线索、审计红线拦截、双层表头与尾行规则；
+- `rules/account-rules.toml`：个人/对公户及开户信息页（Sheet1 / 前置抬头）主体档案规则（主账号、卡号、户名、证件类型/号、手机号、统一社会信用代码、开户机构、客户编号、账户类型/状态等）；
+- 配套 `tests/bank_profiles/*.toml` 脱敏银行表头回归库，确保新增银行不破坏老银行识别。严禁静默猜列落库，人工确认后归一为标准合同 v1（支持内存预检或另存标准合同 `.xlsx` 留底）。
 
 #### P3｜关系图和查证
 

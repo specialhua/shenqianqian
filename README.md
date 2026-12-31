@@ -33,11 +33,13 @@ shenqianqian --verify-copy /路径/synthetic-probe.db
 
 默认在统信 UOS 同时存在 `DISPLAY` 与 `WAYLAND_DISPLAY` 时优先走 `X11 / XWayland`（失败自动回退 Wayland），也可用 `SHENQIANQIAN_WINDOW_BACKEND=wayland|x11` 手动对比。若系统后端未选中软件渲染，可在启动前执行 `export SLINT_BACKEND=winit-software`。若系统默认 sans-serif 只有 WOFF2，可参考 `docs/fontconfig-linux.example`。
 
-## 90 秒演示、持久加密工作库（P1）与质量复核（P2）
+## 90 秒演示、持久加密工作库（P1）、质量复核（P2）与银行原始表引导导入（P2.5）
 
 1. **内存演示（默认入口）**：从根目录或 UOS 应用菜单启动，默认进入内存演示并加载 `fixtures/A.xlsx`（4 条观察、3 条边，关闭清空）。点击 `700000.00` 可核对 2 条原始付款。
 2. **显式新建/解锁加密工作库（数据库 v1 + 兼容增量表 `quarantine` / `review_decisions`，向下兼容已有 v1 库及 `ledger` CLI）**：在顶部第 1 行输入库路径与遮蔽口令，点「新建加密库」创建**空白**加密库（绝不自动灌入 A；已存在文件拒绝覆盖），或点「解锁加密库」打开已有库（错误口令拒绝且原文件字节零改动）。
-3. **导入前预检、全批暂缓与逐行隔离待核（P2）**：点「预览导入」/「预检 A」/「预检 B」在后台单写线程解析并展示本方、期间、有效行数、隔离待核数、收支、余额、逐行定位（`工作表!物理行 [列] (原因码) 原值`）及 SHA-256；公式、重复列、余额断点触发全批暂缓，未核 OCR / 数值长账号 / 文本科学计数法进入「隔离待核」保留原行；点「取消导入」零写入，点「确认写入」原子提交。
+3. **标准合同 XLSX 与银行原始电子流水（XLSX / XLS / CSV）引导导入（P2 / P2.5）**：
+   - **标准合同直通**：选择标准合同 v1 `.xlsx` 点击「预览导入」直接进入 P2 预检（展示本方、期间、有效行数、隔离待核数、收支、余额、逐行定位及 SHA-256）。
+   - **银行原始表引导映射（独立 `crates/trace-importer`）**：选择非标准 `.xlsx` / `.xls` / `.csv`（含 `fixtures/raw/bank_multisheet.xlsx`、`fixtures/raw/bank_gbk.csv`）点击「预览导入」，自动扫描多 Sheet 角色（如 Sheet1 开户信息自动关联 Sheet2 流水）、跳过前置抬头与双层分组表头、识别尾部合计行与倒序流水、展示候选列/样本值/冲突与主动排除列（如 `可用余额`/`起息日`）。**严禁静默落库**：用户可在第 3 行切换工作表、修改本方账号、微调列映射（如 `date=1,amount=4`）、开关倒序重排，或点「另存标准表」导出标准合同 v1 `.xlsx` 留底；点击「按映射预检」后走同一套 P2 质检与余额链勾稽，再点「确认写入」原子提交（点「取消导入」零写入）。
 4. **多候选并列复核、锚点任务与删批（P1/P2）**：支持双方镜像与跨批同方重报候选索引（按币种/账户对/金额/日期范围分桶，多候选并列展示、严禁按文件顺序抢占，同批真实双笔不压缩）。点「查看候选」→「上一对/下一对」任选候选，填写复核理由后点「确认同一笔」「标为不同笔」或「撤销复核」；若某方向仍有未决候选，画布边会显示 `(+待核)` 提示。在 A 上保存锚点任务 `sample` 后退出重开、补 B、重复补 B、删 B，结果与 `ledger` 逐字一致。
 
 ## 运行完整回归
@@ -54,7 +56,9 @@ sh check.sh
 
 | 命令 | 行为 |
 |---|---|
-| preview 文件 [legacy] | 不开库，预览并验证，DB路径可填 - |
+| inspect-raw 文件 [表号] | 不开库，扫描银行原始 XLSX / XLS / CSV 结构、开户信息页与字段映射候选，DB路径可填 - |
+| convert 原文件 输出.xlsx [本方账号] [列微调] | 按确认映射将原始表转换为标准合同 v1 XLSX 留底，DB路径可填 - |
+| preview 文件 [legacy] | 不开库，预览并验证标准表，DB路径可填 - |
 | add 文件 [legacy] | 首次建库，整批提交，输出 SHA-256 |
 | rows / show | 逐观察查看 ID，或查看聚合与未决 |
 | pair 行ID1 行ID2 / undo 行ID | 手动建立或解除两端对应，行 ID 形如文件摘要:物理行号 |
@@ -67,8 +71,9 @@ sh check.sh
 ## 目录
 
 - crates/trace-core：金额、镜像、边、路径、布局、区间。
-- crates/trace-store：XLSX 读取、SQLCipher、命令行、回归和样例生成器。
-- crates/trace-desktop：Slint 界面和 CPU 连线层。
-- fixtures：标准空表及合成用例，legacy 下两份保留原 ZIP 的输入。
+- crates/trace-importer：独立电子流水读取与引导映射（XLSX / XLS / CSV、多 Sheet 发现、前置抬头提取、版本化表头规则库 `import-rules-v1` 与标准合同 v1 导出）。
+- crates/trace-store：标准合同校验、SQLCipher、命令行、回归和样例生成器。
+- crates/trace-desktop：Slint 界面、后台单写线程和 CPU 连线层。
+- fixtures：标准空表及合成用例；`fixtures/raw/` 下含合成多 Sheet 银行表与 GB18030 CSV 测试样例；`legacy` 下两份保留原 ZIP 的输入。
 - fonts：由 Google Fonts 的 [Noto Sans SC](https://github.com/google/fonts/tree/main/ofl/notosanssc) 可变字体实例化为字重 450 的静态字形，改名 Trace Sample SC，源版权和 SIL OFL 1.1 见 fonts/OFL.txt。
 - docs：测试记录、界面图、原型对照。未分发循迹源码或资产。正式发布前按锁定版本审查 Slint、加密库及全部第三方组件许可和目标机运行环境。

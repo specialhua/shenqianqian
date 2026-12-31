@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use trace_core::{yuan, Candidate, Decision, Event, ReviewKind, Row};
-use trace_store::import::{inspect, Batch, BatchSummary, ImportOutcome, QuarantinedRow};
+use trace_importer::{analyze_file, materialize, parse_override_spec, ImportAnalysis, MappingPlan};
+use trace_store::import::{
+    inspect, inspect_standard_workbook, Batch, BatchSummary, ImportOutcome, QuarantinedRow,
+};
 use trace_store::{report, BatchRecord, Store, TaskRecord};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +169,26 @@ pub enum Command {
     PreviewImport {
         path: PathBuf,
     },
+    UpdateRawMapping {
+        mapping_seq: u64,
+        sheet_index: usize,
+        owner_account: String,
+        reverse_order: bool,
+        override_spec: String,
+    },
+    ConfirmRawMapping {
+        mapping_seq: u64,
+        owner_account: String,
+        reverse_order: bool,
+        override_spec: String,
+    },
+    ExportStandardXlsx {
+        mapping_seq: u64,
+        out_path: PathBuf,
+        owner_account: String,
+        reverse_order: bool,
+        override_spec: String,
+    },
     CommitImport {
         preview_seq: u64,
     },
@@ -225,6 +248,16 @@ pub enum ResponseBody {
         duplicate_in_db: bool,
         message: String,
     },
+    RawMappingAnalyzed {
+        snapshot: Snapshot,
+        mapping_seq: u64,
+        sheet_count: usize,
+        selected_sheet: usize,
+        owner_account: String,
+        reverse_order: bool,
+        has_conflicts: bool,
+        message: String,
+    },
     DiagnosticText {
         message: String,
     },
@@ -271,12 +304,21 @@ struct StagedImport {
     batch: Batch,
 }
 
+struct StagedRawMapping {
+    mapping_seq: u64,
+    db_id: String,
+    path: PathBuf,
+    analysis: ImportAnalysis,
+    plan: MappingPlan,
+}
+
 struct WorkerEngine {
     store: Option<Store>,
     db_id: String,
     revision: i64,
     mode: DbMode,
     staged: Option<StagedImport>,
+    staged_mapping: Option<StagedRawMapping>,
 }
 
 impl WorkerEngine {
@@ -287,6 +329,7 @@ impl WorkerEngine {
             revision: 0,
             mode: DbMode::MemoryDemo,
             staged: None,
+            staged_mapping: None,
         }
     }
 
@@ -365,6 +408,7 @@ impl WorkerEngine {
         let result = match cmd {
             Command::Shutdown => {
                 self.staged = None;
+                self.staged_mapping = None;
                 self.store = None;
                 return None;
             }
@@ -373,6 +417,7 @@ impl WorkerEngine {
                 fixture_a,
             } => (|| -> Result<ResponseBody, String> {
                 self.staged = None;
+                self.staged_mapping = None;
                 let mut db = Store::open(":memory:", "synthetic")
                     .map_err(|e| format!("初始化内存演示失败：{e}"))?;
                 let mut msg =
@@ -402,6 +447,7 @@ impl WorkerEngine {
                 let db = Store::create_new(&path_str, &key).map_err(|e| e.to_string())?;
                 let ver = db.cipher_version().map_err(|e| e.to_string())?;
                 self.staged = None;
+                self.staged_mapping = None;
                 self.store = Some(db);
                 self.mode = DbMode::Persistent(path.clone());
                 let snapshot = self.snapshot()?;
@@ -411,7 +457,7 @@ impl WorkerEngine {
                      库 ID：{}\n\
                      修订号：{}\n\
                      加密引擎：SQLCipher {ver}\n\
-                     当前观察 0 条。请在下方选择标准 XLSX 并点击「预览导入」。",
+                     当前观察 0 条。请在下方选择标准 XLSX 或银行原始 XLSX/XLS/CSV 并点击「预览导入」。",
                     path.display(),
                     snapshot.db_id,
                     snapshot.revision,
@@ -428,6 +474,7 @@ impl WorkerEngine {
                 let db = Store::open_existing(&path_str, &key).map_err(|e| e.to_string())?;
                 let ver = db.cipher_version().map_err(|e| e.to_string())?;
                 self.staged = None;
+                self.staged_mapping = None;
                 self.store = Some(db);
                 self.mode = DbMode::Persistent(path.clone());
                 let snapshot = self.snapshot()?;
@@ -475,6 +522,55 @@ impl WorkerEngine {
             Command::PreviewImport { path } => (|| -> Result<ResponseBody, String> {
                 self.check_context(exp_db, expected_revision)?;
                 self.staged = None;
+                self.staged_mapping = None;
+
+                // 先由独立 trace-importer 探测文件：若符合审钱钱标准合同 v1 则直通 P2 严格预检；
+                // 否则进入 P2.5 银行原始电子流水（XLSX / XLS / CSV）引导映射确认流程。
+                let is_raw = match analyze_file(&path, None) {
+                    Ok(analysis) if !analysis.is_standard_contract => {
+                        let plan = analysis.default_plan();
+                        let message = analysis.format_report(&plan);
+                        let sheet_count = analysis.sheet_summaries.len();
+                        let selected_sheet = analysis.selected_sheet;
+                        let owner_account = plan.owner_account.clone();
+                        let reverse_order = plan.reverse_order;
+                        let has_conflicts = !analysis.conflicts.is_empty();
+                        self.staged_mapping = Some(StagedRawMapping {
+                            mapping_seq: seq,
+                            db_id: self.db_id.clone(),
+                            path: path.clone(),
+                            analysis,
+                            plan,
+                        });
+                        let snapshot = self.snapshot()?;
+                        return Ok(ResponseBody::RawMappingAnalyzed {
+                            snapshot,
+                            mapping_seq: seq,
+                            sheet_count,
+                            selected_sheet,
+                            owner_account,
+                            reverse_order,
+                            has_conflicts,
+                            message,
+                        });
+                    }
+                    Ok(_) => false,
+                    Err(err) => {
+                        // 对于非标准扩展名（.xls / .csv）直接返回 importer 的结构化错误；
+                        // 对于 .xlsx 交回 inspect 以便输出标准全批暂缓报告。
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if ext != "xlsx" {
+                            return Err(err);
+                        }
+                        false
+                    }
+                };
+                let _ = is_raw;
+
                 match inspect(&path, false) {
                     ImportOutcome::Ready(batch) => {
                         let dup = self
@@ -504,6 +600,141 @@ impl WorkerEngine {
                     }
                 }
             })(),
+            Command::UpdateRawMapping {
+                mapping_seq,
+                sheet_index,
+                owner_account,
+                reverse_order,
+                override_spec,
+            } => (|| -> Result<ResponseBody, String> {
+                self.check_context(exp_db, expected_revision)?;
+                self.staged = None;
+                let Some(mut staged_map) = self.staged_mapping.take() else {
+                    return Err("当前没有待调整的原始表映射，请先点击「预览导入」".into());
+                };
+                if staged_map.mapping_seq != mapping_seq || staged_map.db_id != self.db_id {
+                    return Err("映射会话已过期，请重新点击「预览导入」".into());
+                }
+                if sheet_index != staged_map.analysis.selected_sheet {
+                    let re_analysis = analyze_file(&staged_map.path, Some(sheet_index))?;
+                    let mut new_plan = re_analysis.default_plan();
+                    if !owner_account.trim().is_empty() && new_plan.owner_account.is_empty() {
+                        new_plan.owner_account = owner_account.trim().to_owned();
+                    }
+                    staged_map.analysis = re_analysis;
+                    staged_map.plan = new_plan;
+                } else {
+                    staged_map.plan.owner_account = owner_account.trim().to_owned();
+                    staged_map.plan.reverse_order = reverse_order;
+                    staged_map.plan.column_overrides =
+                        parse_override_spec(&override_spec, staged_map.analysis.headers.len())?;
+                }
+                let (_, eff_conflicts, _) =
+                    staged_map.analysis.effective_mappings(&staged_map.plan);
+                let message = staged_map.analysis.format_report(&staged_map.plan);
+                let sheet_count = staged_map.analysis.sheet_summaries.len();
+                let selected_sheet = staged_map.analysis.selected_sheet;
+                let owner_out = staged_map.plan.owner_account.clone();
+                let rev_out = staged_map.plan.reverse_order;
+                let has_conflicts = !eff_conflicts.is_empty();
+                staged_map.mapping_seq = seq;
+                self.staged_mapping = Some(staged_map);
+                let snapshot = self.snapshot()?;
+                Ok(ResponseBody::RawMappingAnalyzed {
+                    snapshot,
+                    mapping_seq: seq,
+                    sheet_count,
+                    selected_sheet,
+                    owner_account: owner_out,
+                    reverse_order: rev_out,
+                    has_conflicts,
+                    message,
+                })
+            })(),
+            Command::ConfirmRawMapping {
+                mapping_seq,
+                owner_account,
+                reverse_order,
+                override_spec,
+            } => (|| -> Result<ResponseBody, String> {
+                self.check_context(exp_db, expected_revision)?;
+                self.staged = None;
+                let Some(staged_map) = self.staged_mapping.as_mut() else {
+                    return Err("当前没有待确认的原始表映射，请先点击「预览导入」".into());
+                };
+                if staged_map.mapping_seq != mapping_seq || staged_map.db_id != self.db_id {
+                    return Err("映射会话已过期，请重新点击「预览导入」".into());
+                }
+                staged_map.plan.owner_account = owner_account.trim().to_owned();
+                staged_map.plan.reverse_order = reverse_order;
+                staged_map.plan.column_overrides =
+                    parse_override_spec(&override_spec, staged_map.analysis.headers.len())?;
+                let std_wb = materialize(&staged_map.analysis, &staged_map.plan)?;
+                let src_path = staged_map.path.clone();
+                match inspect_standard_workbook(&std_wb) {
+                    ImportOutcome::Ready(batch) => {
+                        let dup = self
+                            .store
+                            .as_ref()
+                            .ok_or("当前尚未打开任何工作库")?
+                            .has_batch(&batch.hash)
+                            .map_err(|e| e.to_string())?;
+                        let summary = batch.summary.clone();
+                        let mut message = summary.format_preview_with_issues(dup, &batch.issues);
+                        if std_wb.excluded_footer_count > 0 {
+                            message.push_str(&format!(
+                                "\n（本次映射已显式排除 {} 行尾部合计/附注行）",
+                                std_wb.excluded_footer_count
+                            ));
+                        }
+                        self.staged = Some(StagedImport {
+                            preview_seq: seq,
+                            db_id: self.db_id.clone(),
+                            batch,
+                        });
+                        let snapshot = self.snapshot()?;
+                        Ok(ResponseBody::ImportPreviewed {
+                            snapshot,
+                            preview_seq: seq,
+                            summary,
+                            duplicate_in_db: dup,
+                            message,
+                        })
+                    }
+                    ImportOutcome::Held { hash, issues } => {
+                        Err(ImportOutcome::format_held_report(&src_path, &hash, &issues))
+                    }
+                }
+            })(),
+            Command::ExportStandardXlsx {
+                mapping_seq,
+                out_path,
+                owner_account,
+                reverse_order,
+                override_spec,
+            } => (|| -> Result<ResponseBody, String> {
+                self.check_context(exp_db, expected_revision)?;
+                let Some(staged_map) = self.staged_mapping.as_mut() else {
+                    return Err("当前没有可导出的原始表映射，请先预览银行原始表".into());
+                };
+                if staged_map.mapping_seq != mapping_seq || staged_map.db_id != self.db_id {
+                    return Err("映射会话已过期，请重新点击「预览导入」".into());
+                }
+                staged_map.plan.owner_account = owner_account.trim().to_owned();
+                staged_map.plan.reverse_order = reverse_order;
+                staged_map.plan.column_overrides =
+                    parse_override_spec(&override_spec, staged_map.analysis.headers.len())?;
+                let std_wb = materialize(&staged_map.analysis, &staged_map.plan)?;
+                std_wb.export_standard_xlsx(&out_path)?;
+                Ok(ResponseBody::DiagnosticText {
+                    message: format!(
+                        "已导出审钱钱标准合同 v1 工作簿留底：\n  输出路径：{}\n  记录数：{} 行（含有效/待核）\n  原件摘要 (SHA-256)：{}\n\n提示：您仍可直接点击「按映射预检」将本文件导入当前工作库，或日后直接导入上述标准表。",
+                        out_path.display(),
+                        std_wb.rows.len(),
+                        std_wb.original_hash
+                    ),
+                })
+            })(),
             Command::CommitImport { preview_seq } => (|| -> Result<ResponseBody, String> {
                 self.check_context(exp_db, expected_revision)?;
                 let Some(staged) = self.staged.take() else {
@@ -512,6 +743,7 @@ impl WorkerEngine {
                 if staged.preview_seq != preview_seq || staged.db_id != self.db_id {
                     return Err("预检状态已过期，请重新点击「预览导入」后再确认写入".into());
                 }
+                self.staged_mapping = None;
                 let added = self
                     .store
                     .as_mut()
@@ -550,6 +782,7 @@ impl WorkerEngine {
             Command::CancelImport => (|| -> Result<ResponseBody, String> {
                 self.check_context(exp_db, expected_revision)?;
                 self.staged = None;
+                self.staged_mapping = None;
                 let snapshot = self.snapshot()?;
                 Ok(ResponseBody::Updated {
                     snapshot,
@@ -1327,5 +1560,118 @@ mod tests {
         assert!(snapshot.decisions.is_empty());
 
         handle.shutdown();
+    }
+
+    #[test]
+    fn p25_worker_guided_mapping_export_and_commit_flow() {
+        let csv_path =
+            std::env::temp_dir().join(format!("sqq-p25-worker-{}.csv", std::process::id()));
+        let export_path = std::env::temp_dir().join(format!(
+            "sqq-p25-worker-{}.standard.xlsx",
+            std::process::id()
+        ));
+        let db_path = temp_db("p25-raw");
+        let csv_content = "\
+账户交易明细（合成测试）\n\
+本方账号,=\"0062220210010000999\",本方户名,合作社测试\n\
+交易日期,收支方向,交易金额,交易后余额,对方账号,对方户名,摘要\n\
+2025-06-02,支出,600000.00,400000.00,B,单位B,转出\n\
+2025-06-01,收入,1000000.00,1000000.00,F,财政F,拨款\n\
+合计,,1600000.00,,,,\n";
+        std::fs::write(&csv_path, csv_content).unwrap();
+
+        let (mut handle, rx, mut guard) = spawn_sync();
+        call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::CreateEncryptedDb {
+                path: db_path.clone(),
+                key: "p25-secret".into(),
+            },
+        )
+        .result
+        .unwrap();
+
+        // 1. 预览原始 CSV -> 返回引导映射视图（非标准合同绝不静默落库）
+        let analyzed = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::PreviewImport {
+                path: csv_path.clone(),
+            },
+        );
+        let ResponseBody::RawMappingAnalyzed {
+            mapping_seq,
+            owner_account,
+            reverse_order,
+            has_conflicts,
+            ..
+        } = analyzed.result.unwrap()
+        else {
+            panic!("expected RawMappingAnalyzed");
+        };
+        assert_eq!(owner_account, "0062220210010000999");
+        assert!(reverse_order);
+        assert!(!has_conflicts);
+
+        // 2. 导出标准合同 v1 XLSX 留底
+        let exp = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::ExportStandardXlsx {
+                mapping_seq,
+                out_path: export_path.clone(),
+                owner_account: owner_account.clone(),
+                reverse_order,
+                override_spec: String::new(),
+            },
+        );
+        assert!(exp.result.is_ok());
+        assert!(export_path.exists());
+
+        // 3. 人工确认映射 -> 进入 P2 预检（尚未入库）
+        let previewed = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::ConfirmRawMapping {
+                mapping_seq,
+                owner_account,
+                reverse_order,
+                override_spec: String::new(),
+            },
+        );
+        let ResponseBody::ImportPreviewed {
+            preview_seq,
+            summary,
+            ..
+        } = previewed.result.unwrap()
+        else {
+            panic!("expected ImportPreviewed");
+        };
+        assert_eq!(summary.row_count, 2);
+        assert_eq!(summary.inflow_total, 100_000_000);
+        assert_eq!(summary.outflow_total, 60_000_000);
+
+        // 4. 确认写入 -> 加密库持久化成功
+        let committed = call(
+            &handle,
+            &rx,
+            &mut guard,
+            Command::CommitImport { preview_seq },
+        );
+        let ResponseBody::Updated { snapshot, .. } = committed.result.unwrap() else {
+            panic!("expected Updated");
+        };
+        assert_eq!(snapshot.row_count, 2);
+        assert_eq!(snapshot.batches.len(), 1);
+
+        handle.shutdown();
+        let _ = std::fs::remove_file(&csv_path);
+        let _ = std::fs::remove_file(&export_path);
+        let _ = std::fs::remove_file(&db_path);
     }
 }

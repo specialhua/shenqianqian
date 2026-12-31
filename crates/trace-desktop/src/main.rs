@@ -14,13 +14,13 @@ use trace_store::Res;
 use worker::{Command, Request, Response, ResponseBody, ResponseGuard, Snapshot, WorkerHandle};
 
 const CANVAS_W: i32 = 1112;
-const CANVAS_H: i32 = 290;
+const CANVAS_H: i32 = 258;
 
 slint::slint! {
 import { Button, LineEdit, TextEdit } from "std-widgets.slint";
 export struct Mark { px: int, py: int, label: string, hint: string, node: bool, caption: string }
 export component Desk inherits Window {
- title: "审钱钱 (shenqianqian) · 财政资金追踪 · 质量核验与多候选复核";
+ title: "审钱钱 (shenqianqian) · 财政资金追踪 · 引导导入与质量复核";
  width: 1160px; height: 780px; background:#f2f5f8;
  in property <image> links;
  in property <[Mark]> marks;
@@ -28,7 +28,10 @@ export component Desk inherits Window {
  in property <string> mode-label: "内存演示（关闭清空）";
  in property <string> detail-title: "证据、导入预检与多候选复核 · 点击金额查看原行，支持 Ctrl+A / Ctrl+C 复制";
  in property <string> cand-label: "候选 0/0";
+ in property <string> sheet-label: "表 0/0";
  in property <bool> preview-ready: false;
+ in property <bool> mapping-ready: false;
+ in property <bool> mapping-reverse: false;
  in property <bool> cand-ready: false;
  in property <bool> can-undo: false;
  in property <bool> has-batch: false;
@@ -38,20 +41,22 @@ export component Desk inherits Window {
  in-out property <string> db-path;
  in-out property <string> db-key;
  in-out property <string> source: "fixtures/A.xlsx";
+ in-out property <string> map-owner;
+ in-out property <string> map-overrides;
  in-out property <string> review-reason;
  in-out property <string> task-name: "sample";
  in-out property <string> anchor-id;
  callback action(string);
  callback drain-responses();
 
- Rectangle {x:0px; y:0px; width:100%; height:60px; background:#16364f;
- Text {x:24px; y:12px; color:white; text:"审钱钱"; font-size:23px; font-weight:700;}
- Text {x:112px; y:19px; color:#93d4ce; text:root.mode-label; font-size:13px;}
- Text {x:510px; y:19px; color:white; text:root.stats; font-size:14px;}
+ Rectangle {x:0px; y:0px; width:100%; height:56px; background:#16364f;
+ Text {x:24px; y:11px; color:white; text:"审钱钱"; font-size:23px; font-weight:700;}
+ Text {x:112px; y:17px; color:#93d4ce; text:root.mode-label; font-size:13px;}
+ Text {x:510px; y:17px; color:white; text:root.stats; font-size:14px;}
  }
 
  // 第 1 行：持久加密工作库（新建 / 解锁 / 切回内存演示），口令严格遮蔽
- HorizontalLayout {x:24px; y:68px; width:1112px; height:32px; spacing:8px;
+ HorizontalLayout {x:24px; y:62px; width:1112px; height:30px; spacing:8px;
  LineEdit {text <=> root.db-path; placeholder-text:"加密工作库路径（如 ~/shenqianqian-work/test.db）"; horizontal-stretch:2;}
  LineEdit {text <=> root.db-key; input-type: InputType.password; placeholder-text:"库口令（遮蔽输入，错误口令不覆盖文件）"; horizontal-stretch:1;}
  Button {text:"新建加密库"; enabled:!root.busy; clicked=>{root.action("db_create");}}
@@ -59,20 +64,32 @@ export component Desk inherits Window {
  Button {text:"内存演示"; enabled:!root.busy; clicked=>{root.action("db_demo");}}
  }
 
- // 第 2 行：标准表导入前预检 / 确认 / 取消 + 隔离待核查看
- HorizontalLayout {x:24px; y:106px; width:1112px; height:32px; spacing:8px;
- LineEdit {text <=> root.source; placeholder-text:"标准 XLSX 路径（支持中文输入法与路径复制）"; horizontal-stretch:2;}
+ // 第 2 行：标准表 / 银行原始表（XLSX / XLS / CSV）导入前预检 / 确认 / 取消
+ HorizontalLayout {x:24px; y:98px; width:1112px; height:30px; spacing:8px;
+ LineEdit {text <=> root.source; placeholder-text:"标准 XLSX 或银行原始 XLSX / XLS / CSV 路径"; horizontal-stretch:2;}
  Button {text:"预览导入"; enabled:!root.busy; clicked=>{root.action("preview");}}
  Button {text:"预检 A"; enabled:!root.busy; clicked=>{root.action("preview_a");}}
  Button {text:"预检 B"; enabled:!root.busy; clicked=>{root.action("preview_b");}}
  Button {text:"确认写入"; enabled:!root.busy && root.preview-ready; clicked=>{root.action("commit");}}
- Button {text:"取消导入"; enabled:!root.busy && root.preview-ready; clicked=>{root.action("cancel");}}
+ Button {text:"取消导入"; enabled:!root.busy && (root.preview-ready || root.mapping-ready); clicked=>{root.action("cancel");}}
  Button {text:"隔离待核"; enabled:!root.busy; clicked=>{root.action("quarantine");}}
  Button {text:"全部关系"; enabled:!root.busy; clicked=>{root.action("all");}}
  }
 
- // 第 3 行：P2 多候选并列复核（任选候选、填复核理由、确认同一笔 / 标为不同笔 / 撤销）
- HorizontalLayout {x:24px; y:144px; width:1112px; height:32px; spacing:8px;
+ // 第 3 行：P2.5 银行原始电子表格引导映射（仅在打开非标准银行表/CSV时启用，严禁静默落库）
+ HorizontalLayout {x:24px; y:134px; width:1112px; height:30px; spacing:6px;
+ Button {text:"切表"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_next_sheet");}}
+ Text {text:root.sheet-label; vertical-alignment:center; color:#224861; font-size:12px; width:56px;}
+ LineEdit {text <=> root.map-owner; enabled:root.mapping-ready; placeholder-text:"本方账号（自动从Sheet1/抬头提取，可修改）"; horizontal-stretch:1;}
+ LineEdit {text <=> root.map-overrides; enabled:root.mapping-ready; placeholder-text:"列微调(可选，如 date=1,amount=4)"; horizontal-stretch:1;}
+ Button {text: root.mapping-reverse ? "倒序重排:开" : "倒序重排:关"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_toggle_rev");}}
+ Button {text:"刷新映射"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_refresh");}}
+ Button {text:"按映射预检"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_confirm");}}
+ Button {text:"另存标准表"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_export");}}
+ }
+
+ // 第 4 行：P2 多候选并列复核（任选候选、填复核理由、确认同一笔 / 标为不同笔 / 撤销）
+ HorizontalLayout {x:24px; y:170px; width:1112px; height:30px; spacing:8px;
  Button {text:"查看候选"; enabled:!root.busy; clicked=>{root.action("review");}}
  Button {text:"上一对"; enabled:!root.busy && root.cand-ready; clicked=>{root.action("cand_prev");}}
  Button {text:"下一对"; enabled:!root.busy && root.cand-ready; clicked=>{root.action("cand_next");}}
@@ -83,8 +100,8 @@ export component Desk inherits Window {
  Button {text:"撤销复核"; enabled:!root.busy && root.can-undo; clicked=>{root.action("undo_review");}}
  }
 
- // 第 4 行：锚点任务与批次管理 + P0 诊断
- HorizontalLayout {x:24px; y:182px; width:1112px; height:32px; spacing:8px;
+ // 第 5 行：锚点任务与批次管理 + P0 诊断
+ HorizontalLayout {x:24px; y:206px; width:1112px; height:30px; spacing:8px;
  LineEdit {text <=> root.task-name; placeholder-text:"任务名"; width:100px;}
  LineEdit {text <=> root.anchor-id; placeholder-text:"锚点行 ID（批次摘要:物理行号）"; horizontal-stretch:2;}
  Button {text:"保存锚点"; enabled:!root.busy; clicked=>{root.action("task_save");}}
@@ -95,8 +112,8 @@ export component Desk inherits Window {
  }
 
  // 画布区
- Rectangle {x:24px; y:222px; width:1112px; height:290px; background:white; border-radius:10px; clip:true;
- Image {source:root.links; width:1112px; height:290px;}
+ Rectangle {x:24px; y:244px; width:1112px; height:258px; background:white; border-radius:10px; clip:true;
+ Image {source:root.links; width:1112px; height:258px;}
  for m in root.marks : Rectangle {
  x:m.px * 1px; y:m.py * 1px; width: m.node ? 134px : 168px; height:m.node ? 54px : 32px;
  background:m.node ? #184c66 : touch.has-hover ? #bbe7de : #e0f2ef;
@@ -107,8 +124,8 @@ export component Desk inherits Window {
  }
  }
 
- Text {x:26px; y:518px; height:24px; text:root.detail-title; font-size:14px; color:#224861;}
- TextEdit {x:24px; y:544px; width:1112px; height:220px; text:root.detail; read-only:true;}
+ Text {x:26px; y:508px; height:24px; text:root.detail-title; font-size:14px; color:#224861;}
+ TextEdit {x:24px; y:534px; width:1112px; height:230px; text:root.detail; read-only:true;}
 }
 }
 
@@ -117,6 +134,10 @@ struct UiState {
     backend: String,
     font_info: String,
     staged_preview_seq: Option<u64>,
+    staged_mapping_seq: Option<u64>,
+    mapping_sheet_count: usize,
+    mapping_selected_sheet: usize,
+    mapping_reverse: bool,
     last_snapshot: Option<Snapshot>,
     selected_candidate: usize,
     last_batch_hash: Option<String>,
@@ -131,6 +152,10 @@ impl UiState {
             backend,
             font_info,
             staged_preview_seq: None,
+            staged_mapping_seq: None,
+            mapping_sheet_count: 0,
+            mapping_selected_sheet: 0,
+            mapping_reverse: false,
             last_snapshot: None,
             selected_candidate: 0,
             last_batch_hash: None,
@@ -325,7 +350,10 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
             task_events,
         }) => {
             ui.staged_preview_seq = None;
+            ui.staged_mapping_seq = None;
             w.set_preview_ready(false);
+            w.set_mapping_ready(false);
+            w.set_sheet_label("表 0/0".into());
             let shown = task_events.as_deref().unwrap_or(&snapshot.events);
             if resp.is_db_switch {
                 w.set_anchor_id("".into());
@@ -371,10 +399,39 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
             );
             w.set_detail(message.into());
         }
+        Ok(ResponseBody::RawMappingAnalyzed {
+            snapshot,
+            mapping_seq,
+            sheet_count,
+            selected_sheet,
+            owner_account,
+            reverse_order,
+            has_conflicts,
+            message,
+        }) => {
+            ui.staged_preview_seq = None;
+            w.set_preview_ready(false);
+            ui.staged_mapping_seq = Some(mapping_seq);
+            ui.mapping_sheet_count = sheet_count;
+            ui.mapping_selected_sheet = selected_sheet;
+            ui.mapping_reverse = reverse_order;
+            w.set_mapping_ready(true);
+            w.set_mapping_reverse(reverse_order);
+            w.set_sheet_label(format!("表 {}/{sheet_count}", selected_sheet + 1).into());
+            w.set_map_owner(owner_account.into());
+            render_snapshot(w, ui, &snapshot, &snapshot.events);
+            let conflict_hint = if has_conflicts {
+                "存在列冲突，请在列微调框显式指定后点「刷新映射」"
+            } else {
+                "核对无误后点「按映射预检」进入质量检查"
+            };
+            w.set_detail_title(format!("P2.5 银行原始流水引导映射 · {conflict_hint}").into());
+            w.set_detail(message.into());
+        }
         Ok(ResponseBody::DiagnosticText { message }) => {
             ui.staged_preview_seq = None;
             w.set_preview_ready(false);
-            w.set_detail_title("P0 / P1 加密库自检报告 · 支持 Ctrl+A / Ctrl+C 复制".into());
+            w.set_detail_title("诊断 / 标准表导出回执 · 支持 Ctrl+A / Ctrl+C 复制".into());
             w.set_detail(message.into());
         }
         Err(err) => {
@@ -497,8 +554,87 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
             send_cmd(w, ui, worker, Command::PreviewImport { path }, true);
         }
         "preview" => {
+            w.set_map_overrides("".into());
             let path = PathBuf::from(w.get_source().trim());
             send_cmd(w, ui, worker, Command::PreviewImport { path }, true);
+        }
+        "map_next_sheet" | "map_toggle_rev" | "map_refresh" => {
+            let Some(mapping_seq) = ui.staged_mapping_seq else {
+                w.set_detail("当前没有待调整的原始表映射，请先预览银行原始表或 CSV。".into());
+                return;
+            };
+            let next_sheet = if action == "map_next_sheet" && ui.mapping_sheet_count > 0 {
+                (ui.mapping_selected_sheet + 1) % ui.mapping_sheet_count
+            } else {
+                ui.mapping_selected_sheet
+            };
+            let rev = if action == "map_toggle_rev" {
+                !ui.mapping_reverse
+            } else {
+                ui.mapping_reverse
+            };
+            let owner_account = w.get_map_owner().to_string();
+            let override_spec = w.get_map_overrides().to_string();
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::UpdateRawMapping {
+                    mapping_seq,
+                    sheet_index: next_sheet,
+                    owner_account,
+                    reverse_order: rev,
+                    override_spec,
+                },
+                true,
+            );
+        }
+        "map_confirm" => {
+            let Some(mapping_seq) = ui.staged_mapping_seq else {
+                w.set_detail("当前没有待确认的原始表映射。".into());
+                return;
+            };
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::ConfirmRawMapping {
+                    mapping_seq,
+                    owner_account: w.get_map_owner().to_string(),
+                    reverse_order: ui.mapping_reverse,
+                    override_spec: w.get_map_overrides().to_string(),
+                },
+                true,
+            );
+        }
+        "map_export" => {
+            let Some(mapping_seq) = ui.staged_mapping_seq else {
+                w.set_detail("当前没有可导出的原始表映射。".into());
+                return;
+            };
+            let src = PathBuf::from(w.get_source().trim());
+            let stem = src
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("exported");
+            let out_path = src
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.join(format!("{stem}.standard.xlsx")))
+                .unwrap_or_else(|| PathBuf::from(format!("{stem}.standard.xlsx")));
+            send_cmd(
+                w,
+                ui,
+                worker,
+                Command::ExportStandardXlsx {
+                    mapping_seq,
+                    out_path,
+                    owner_account: w.get_map_owner().to_string(),
+                    reverse_order: ui.mapping_reverse,
+                    override_spec: w.get_map_overrides().to_string(),
+                },
+                true,
+            );
         }
         "commit" => {
             let Some(preview_seq) = ui.staged_preview_seq else {

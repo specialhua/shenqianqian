@@ -9,6 +9,7 @@ vendored-openssl=["rusqlite/bundled-sqlcipher-vendored-openssl"]
 
 [dependencies]
 trace-core={path="../trace-core"}
+trace-importer={path="../trace-importer"}
 rusqlite={version="=0.37.0",features=["bundled-sqlcipher"]}
 calamine="=0.31.0"
 sha2="0.10"

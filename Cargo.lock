@@ -3940,7 +3940,19 @@ dependencies = [
  "sha2",
  "slint",
  "trace-core",
+ "trace-importer",
  "trace-store",
+]
+
+[[package]]
+name = "trace-importer"
+version = "1.2.0"
+dependencies = [
+ "calamine",
+ "chrono",
+ "encoding_rs",
+ "rust_xlsxwriter",
+ "sha2",
 ]
 
 [[package]]
@@ -3953,6 +3965,7 @@ dependencies = [
  "rust_xlsxwriter",
  "sha2",
  "trace-core",
+ "trace-importer",
 ]
 
 [[package]]

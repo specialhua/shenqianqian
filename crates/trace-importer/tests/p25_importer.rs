@@ -754,6 +754,259 @@ fn direction_header_variants_like_jiedai_biaoji_with_jie_dai_values_work() {
 }
 
 #[test]
+fn real_world_22col_sheet1_master_account_and_32col_sheet2_with_extra_clues() {
+    let path = tmp_path("bank-32col-split-card-account.xlsx");
+    let mut wb = Workbook::new();
+
+    // Sheet1: 22列横表开户信息（银行把卡号放在「账号」列，真正主账号放在「借记卡主账户账号」列）
+    let s1 = wb.add_worksheet();
+    s1.set_name("账户信息").unwrap();
+    let s1_hdr = [
+        "账户名称",
+        "证件类型",
+        "证件号码",
+        "账号",
+        "账户类型",
+        "借记卡主账户账号",
+        "币种",
+        "钞汇",
+        "册号",
+        "笔号",
+        "存期",
+        "余额",
+        "可用余额",
+        "开户金额",
+        "可冻结金额",
+        "业务冻结金额",
+        "司法冻结金额",
+        "冻结状态",
+        "转营业外余额",
+        "开户日期",
+        "开户机构号",
+        "开户机构名称",
+    ];
+    let s1_val = [
+        "合成客户张三",
+        "居民身份证",
+        "330102198808081234",
+        "6228480000000001234", // 银行把卡号放「账号」列
+        "借记卡",
+        "110000000000008888", // 真正的主账户账号
+        "人民币",
+        "钞",
+        "0001",
+        "0001",
+        "活期",
+        "40000.00",
+        "40000.00",
+        "0.00",
+        "40000.00",
+        "0.00",
+        "0.00",
+        "正常",
+        "0.00",
+        "2020-01-01",
+        "330101",
+        "示例银行营业部",
+    ];
+    for (c, h) in s1_hdr.iter().enumerate() {
+        s1.write_string(0, c as u16, *h).unwrap();
+        s1.write_string(1, c as u16, s1_val[c]).unwrap();
+    }
+
+    // Sheet2: 32列流水明细（同时存在「账号」和「交易卡号」列 + 大量高价值审计扩展线索列）
+    let s2 = wb.add_worksheet();
+    s2.set_name("交易明细").unwrap();
+    let s2_hdr = [
+        "序号",
+        "客户名称",
+        "账号",
+        "币种",
+        "钞汇",
+        "册号",
+        "笔号",
+        "存期",
+        "交易日期",
+        "交易时间",
+        "活期存款",
+        "交易卡号",
+        "摘要",
+        "借贷方向",
+        "交易金额",
+        "账户余额",
+        "柜员号",
+        "交易机构号",
+        "交易机构名",
+        "对方账号",
+        "对方户名",
+        "对方行名",
+        "对方行号",
+        "交易流水号",
+        "交易渠道",
+        "自助设备编号",
+        "扩充备注",
+        "IP地址",
+        "MAC地址",
+        "第三方订单号",
+        "商户号",
+        "商户名称",
+    ];
+    for (c, h) in s2_hdr.iter().enumerate() {
+        s2.write_string(0, c as u16, *h).unwrap();
+    }
+    let rows = [
+        [
+            "1",
+            "合成客户张三",
+            "6228480000000001234",
+            "人民币",
+            "钞",
+            "0001",
+            "0001",
+            "活期",
+            "2025-06-01",
+            "09:10:00",
+            "活期",
+            "6228480000000001234",
+            "财政补助",
+            "贷",
+            "100000.00",
+            "100000.00",
+            "T001",
+            "330101",
+            "营业部",
+            "0010000000000000001",
+            "财政专户",
+            "示例农商行",
+            "402331000001",
+            "SN20250601001",
+            "超级网银",
+            "",
+            "补助拨款一期",
+            "10.0.0.1",
+            "AA-BB-CC-DD-EE-FF",
+            "ORD-998877",
+            "MCH-001",
+            "示例商户甲",
+        ],
+        [
+            "2",
+            "合成客户张三",
+            "6228480000000001234",
+            "人民币",
+            "钞",
+            "0001",
+            "0001",
+            "活期",
+            "2025-06-02",
+            "14:25:00",
+            "活期",
+            "6228480000000001234",
+            "网银转出",
+            "借",
+            "60000.00",
+            "40000.00",
+            "T002",
+            "330101",
+            "营业部",
+            "6217000000000002345",
+            "合成李四",
+            "示例建行支行",
+            "105331000002",
+            "SN20250602002",
+            "手机银行",
+            "ATM-09",
+            "工程款转付",
+            "10.0.0.2",
+            "11-22-33-44-55-66",
+            "ORD-665544",
+            "MCH-002",
+            "示例建材店",
+        ],
+    ];
+    for (r, row) in rows.iter().enumerate() {
+        for (c, v) in row.iter().enumerate() {
+            s2.write_string(1 + r as u32, c as u16, *v).unwrap();
+        }
+    }
+    wb.save(&path).unwrap();
+
+    let analysis = analyze_file(&path, None).unwrap();
+    // 1. Sheet1 绝不能被误判为流水表，必须识别为 AccountInfo；Sheet2 选中为流水表
+    assert_eq!(analysis.sheet_summaries[0].role, SheetRole::AccountInfo);
+    assert_eq!(
+        analysis.sheet_summaries[1].role,
+        SheetRole::TransactionLedger
+    );
+    assert_eq!(analysis.selected_sheet, 1);
+    // 2. 账号与交易卡号已拆分，无任何假冲突！
+    assert!(
+        analysis.conflicts.is_empty(),
+        "unexpected conflicts: {:?}",
+        analysis.conflicts
+    );
+    let card_map = analysis
+        .mappings
+        .iter()
+        .find(|m| m.role == FieldRole::SelfCard)
+        .unwrap();
+    assert_eq!(card_map.header_text, "交易卡号");
+    let bank_map = analysis
+        .mappings
+        .iter()
+        .find(|m| m.role == FieldRole::CounterBank)
+        .unwrap();
+    assert_eq!(bank_map.header_text, "对方行名");
+
+    // 3. 主账号自动取「借记卡主账户账号」，原「账号」与「交易卡号」自动归入关联卡号
+    let plan = analysis.default_plan();
+    assert_eq!(plan.owner_account, "110000000000008888");
+    assert_eq!(plan.owner_name, "合成客户张三");
+    assert_eq!(plan.owner_cards, "6228480000000001234");
+    assert_eq!(
+        analysis.extracted_meta.bank_name.as_ref().unwrap().value,
+        "示例银行营业部"
+    );
+    assert_eq!(
+        analysis.extracted_meta.id_type.as_ref().unwrap().value,
+        "居民身份证"
+    );
+    assert_eq!(
+        analysis
+            .extracted_meta
+            .id_number_masked
+            .as_ref()
+            .unwrap()
+            .value,
+        "3301**********1234"
+    );
+
+    // 4. 物化后行内账号虽填的是卡号（与确认的关联卡号一致），不应误触发 OWNER_MISMATCH，且扩展审计线索全部保留
+    let std_wb = materialize(&analysis, &plan).unwrap();
+    assert_eq!(std_wb.rows.len(), 2);
+    match &std_wb.rows[1] {
+        MaterializedRow::Valid(r) => {
+            assert_eq!(r.direction, "付");
+            assert_eq!(r.amount, "60000.00");
+            assert_eq!(r.self_card, "6228480000000001234");
+            assert_eq!(r.counter_bank, "示例建行支行");
+            assert!(r.extra_clues.contains("卡号=6228480000000001234"));
+            assert!(r.extra_clues.contains("对方行=示例建行支行"));
+            assert!(r.extra_clues.contains("交易渠道=手机银行"));
+            assert!(r.extra_clues.contains("扩充备注=工程款转付"));
+            assert!(r.extra_clues.contains("第三方订单号=ORD-665544"));
+            assert!(r.extra_clues.contains("商户名称=示例建材店"));
+            assert!(r.extra_clues.contains("IP地址=10.0.0.2"));
+            assert!(r.extra_clues.contains("MAC地址=11-22-33-44-55-66"));
+            assert!(r.extra_clues.contains("自助设备编号=ATM-09"));
+        }
+        other => panic!("expected valid row with extra clues, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn standard_contract_fixture_is_recognized_as_standard() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/A.xlsx");
     let analysis = analyze_file(&fixture, None).unwrap();

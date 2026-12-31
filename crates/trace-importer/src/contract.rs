@@ -51,10 +51,13 @@ pub struct StandardRow {
     pub direction: String, // "收" 或 "付"
     pub amount: String,    // 正数元，两位小数
     pub balance: String,   // 空或元，两位小数
+    pub self_card: String, // 本行原始交易卡号（与主账号独立保留）
     pub counter_account: String,
     pub counter_name: String,
+    pub counter_bank: String,
     pub bank_ref: String,
     pub summary: String,
+    pub extra_clues: String, // 扩展审计线索（交易渠道/扩充备注/商户/第三方订单号/IP/MAC等）
     pub orig_sheet: String,
     pub orig_row: usize, // 1-based physical row in original file
     pub orig_page: String,
@@ -140,6 +143,13 @@ impl StandardWorkbook {
                 MaterializedRow::Valid(sr) => sr,
                 MaterializedRow::Quarantine { row_for_export, .. } => row_for_export,
             };
+            let export_summary = if r.extra_clues.is_empty() {
+                r.summary.clone()
+            } else if r.summary.is_empty() {
+                format!("[扩展线索: {}]", r.extra_clues)
+            } else {
+                format!("{} [扩展线索: {}]", r.summary, r.extra_clues)
+            };
             let vals = [
                 r.trade_date.as_str(),
                 r.trade_time.as_str(),
@@ -149,7 +159,7 @@ impl StandardWorkbook {
                 r.counter_account.as_str(),
                 r.counter_name.as_str(),
                 r.bank_ref.as_str(),
-                r.summary.as_str(),
+                export_summary.as_str(),
                 r.orig_sheet.as_str(),
                 &r.orig_row.to_string(),
                 r.orig_page.as_str(),
@@ -215,8 +225,11 @@ pub fn materialize(
     }
 
     let owner_trimmed = plan.owner_account.trim();
-    if owner_trimmed.is_empty() && col_of(FieldRole::SelfAccount).is_none() {
-        return Err("缺少「本方账号」：请先在界面填写本方账号，或映射本方账号列".into());
+    if owner_trimmed.is_empty()
+        && col_of(FieldRole::SelfAccount).is_none()
+        && col_of(FieldRole::SelfCard).is_none()
+    {
+        return Err("缺少「本方主账号/卡号」：请先在界面填写本方账号或卡号，或映射本方列".into());
     }
     if !owner_trimmed.is_empty() && crate::normalize::is_scientific_notation(owner_trimmed) {
         return Err("本方账号为科学计数法文本，疑似精度丢失，禁止猜测还原".into());
@@ -230,9 +243,11 @@ pub fn materialize(
     let exp_col = col_of(FieldRole::ExpenseAmount);
     let bal_col = col_of(FieldRole::Balance);
     let self_acct_col = col_of(FieldRole::SelfAccount);
+    let self_card_col = col_of(FieldRole::SelfCard);
     let self_name_col = col_of(FieldRole::SelfName);
     let other_acct_col = col_of(FieldRole::CounterAccount);
     let other_name_col = col_of(FieldRole::CounterName);
+    let other_bank_col = col_of(FieldRole::CounterBank);
     let payer_acct_col = col_of(FieldRole::PayerAccount);
     let payer_name_col = col_of(FieldRole::PayerName);
     let payee_acct_col = col_of(FieldRole::PayeeAccount);
@@ -240,6 +255,17 @@ pub fn materialize(
     let ref_col = col_of(FieldRole::BankRef);
     let summary_col = col_of(FieldRole::Summary);
     let curr_col = col_of(FieldRole::Currency);
+
+    let confirmed_cards: std::collections::BTreeSet<String> =
+        plan.parsed_cards().into_iter().collect();
+    let eff_mapped_cols: std::collections::BTreeSet<usize> =
+        eff_maps.iter().filter_map(|m| m.col_idx).collect();
+    let active_extra_cols: Vec<(usize, String)> = analysis
+        .extra_clue_columns
+        .iter()
+        .filter(|(idx, _)| !eff_mapped_cols.contains(idx))
+        .cloned()
+        .collect();
 
     let mut effective_owner = owner_trimmed.to_owned();
     let mut effective_owner_name = plan.owner_name.trim().to_owned();
@@ -250,6 +276,31 @@ pub fn materialize(
         .rows
         .get(analysis.data_start_idx..analysis.data_end_exclusive)
         .unwrap_or(&[]);
+
+    // 预先探测单账户方向模式下，全表「借/付」行的正负号习惯：
+    // - 绝大多数银行正常借方金额为正数，负数为红字冲正（借方 -5000 表示资金回冲 +5000）；
+    // - 少数银行习惯全表支出全部带负号（此时全表不存在正数借方行）。
+    let has_positive_debit = if mode == TableMode::SingleAccountDirection {
+        slice.iter().any(|row| {
+            let dir_txt = dir_col
+                .and_then(|c| row.get(c))
+                .map(CellVal::display_text)
+                .unwrap_or_default();
+            if parse_direction_text(&dir_txt) == Some(false) {
+                amt_col
+                    .and_then(|c| {
+                        parse_amount_cell(row.get(c), plan.amount_unit)
+                            .ok()
+                            .flatten()
+                    })
+                    .is_some_and(|v| v > 0)
+            } else {
+                false
+            }
+        })
+    } else {
+        true
+    };
 
     // 若用户确认倒序重排，则保留每条记录原始物理行号，按原行逆序迭代
     let row_indices: Vec<usize> = if plan.reverse_order {
@@ -305,17 +356,49 @@ pub fn materialize(
             })
             .map(i64::abs);
 
+        let build_extra_clues =
+            |row_self_card: &str, row_other_bank: &str, reversal_tag: Option<&str>| -> String {
+                let mut parts = Vec::new();
+                if !row_self_card.is_empty() {
+                    parts.push(format!("卡号={row_self_card}"));
+                } else if self_card_col.is_some() {
+                    // 显式保留账户级无卡流水（如结息、计息、账户费）标记，避免按卡筛选时遗漏
+                    parts.push("卡号=(无卡/主账户)".into());
+                }
+                if let Some(tag) = reversal_tag {
+                    parts.push(format!("冲正红字={tag}"));
+                }
+                if !row_other_bank.is_empty() {
+                    parts.push(format!("对方行={row_other_bank}"));
+                }
+                for (c_idx, col_name) in &active_extra_cols {
+                    let val = row
+                        .get(*c_idx)
+                        .map(CellVal::display_text)
+                        .unwrap_or_default();
+                    if !val.is_empty() {
+                        parts.push(format!("{col_name}={val}"));
+                    }
+                }
+                parts.join(" | ")
+            };
+
         let make_quarantine = |col: &str, code: &str, raw_val: String, detail: String| {
+            let row_card = get_text(self_card_col);
+            let row_bank = get_text(other_bank_col);
             let export_row = StandardRow {
                 trade_date: rough_date.clone(),
                 trade_time: rough_time.clone(),
                 direction: String::new(),
                 amount: rough_amount.map(format_cents_plain).unwrap_or_default(),
                 balance: get_text(bal_col),
+                self_card: row_card.clone(),
                 counter_account: get_text(other_acct_col),
                 counter_name: get_text(other_name_col),
+                counter_bank: row_bank.clone(),
                 bank_ref: get_text(ref_col),
                 summary: get_text(summary_col),
+                extra_clues: build_extra_clues(&row_card, &row_bank, None),
                 orig_sheet: sheet.name.clone(),
                 orig_row: phys_row,
                 orig_page: String::new(),
@@ -338,20 +421,45 @@ pub fn materialize(
             }
         };
 
-        // 若有本方账号列，先检验本方账号单元格安全性
+        // 若有本方账号列，先检验本方账号单元格安全性；
+        // 若用户确认了「主账号 + 关联卡号」，允许行内账号列取主账号或已确认的关联卡号（兼容把卡号写在「账号」列的银行）。
+        let mut row_self_card = String::new();
+        if let Some(cc) = self_card_col {
+            match parse_account_cell(row.get(cc)) {
+                Ok(c_val) => {
+                    if effective_owner.is_empty() && !c_val.is_empty() {
+                        effective_owner = c_val.clone();
+                    }
+                    row_self_card = c_val;
+                }
+                Err((code, detail)) => {
+                    materialized.push(make_quarantine(
+                        "本方卡号",
+                        code,
+                        get_text(Some(cc)),
+                        detail,
+                    ));
+                    continue;
+                }
+            }
+        }
         if let Some(sc) = self_acct_col {
             match parse_account_cell(row.get(sc)) {
                 Ok(a) if !a.is_empty() => {
                     if effective_owner.is_empty() {
                         effective_owner = a;
-                    } else if a != effective_owner {
+                    } else if a != effective_owner && !confirmed_cards.contains(&a) {
                         materialized.push(make_quarantine(
                             "本方账号",
                             "OWNER_MISMATCH",
                             a,
-                            format!("行内本方账号与已确认本方账号（{effective_owner}）不一致"),
+                            format!(
+                                "行内本方账号与已确认主账号（{effective_owner}）及关联卡号均不一致"
+                            ),
                         ));
                         continue;
+                    } else if a != effective_owner && row_self_card.is_empty() {
+                        row_self_card = a;
                     }
                 }
                 Ok(_) => {}
@@ -390,12 +498,22 @@ pub fn materialize(
                 }
             };
 
-        // 2. 按模式解析方向、金额与对手账号/户名
-        let resolved: Result<(bool, i64, String, String), (&str, &str, String, String)> = match mode
-        {
+        let row_summary_text = get_text(summary_col);
+        let row_is_reversal_hint = is_reversal_text(&row_summary_text)
+            || active_extra_cols.iter().any(|(c_idx, _)| {
+                row.get(*c_idx)
+                    .map(CellVal::display_text)
+                    .is_some_and(|t| is_reversal_text(&t))
+            });
+
+        // 2. 按模式解析方向、金额、对手账号/户名与可选红字冲正标记
+        let resolved: Result<
+            (bool, i64, String, String, Option<String>),
+            (&str, &str, String, String),
+        > = match mode {
             TableMode::SingleAccountDirection => (|| {
                 let raw_dir = get_text(dir_col);
-                let is_in = parse_direction_text(&raw_dir).ok_or((
+                let base_is_in = parse_direction_text(&raw_dir).ok_or((
                     "方向",
                     "INVALID_DIRECTION",
                     raw_dir.clone(),
@@ -412,19 +530,34 @@ pub fn materialize(
                         "金额为零".into(),
                     ));
                 }
-                // 若金额本身带负号，检查是否与方向列矛盾
-                if (amt < 0 && is_in) || (amt > 0 && raw_dir.starts_with('-')) {
-                    return Err((
-                        "方向/金额",
-                        "DIRECTION_AMOUNT_CONFLICT",
-                        format!("{raw_dir} / {}", get_text(amt_col)),
-                        "方向列与金额符号存在矛盾，禁止自动猜测".into(),
-                    ));
-                }
+                let (effective_is_in, reversal_tag) = if amt < 0 {
+                    if base_is_in {
+                        // 贷方负数：红字冲正，实际账面资金减少（付）
+                        (
+                            false,
+                            Some(format!("贷方负数({})", format_cents_plain(amt))),
+                        )
+                    } else if has_positive_debit || row_is_reversal_hint {
+                        // 借方负数且同表正常借方为正数（或摘要标明冲正/抹账/红字）：
+                        // 借方红字冲正，实际账面资金回冲增加（收）
+                        (true, Some(format!("借方负数({})", format_cents_plain(amt))))
+                    } else {
+                        // 全表借方均带负号（支出自带负号的银行格式）
+                        (false, None)
+                    }
+                } else {
+                    (base_is_in, None)
+                };
                 let other_acct = parse_account_cell(get_cell(other_acct_col))
                     .map_err(|(c, d)| ("对方账号", c, get_text(other_acct_col), d))?;
                 let other_name = get_text(other_name_col);
-                Ok((is_in, amt.abs(), other_acct, other_name))
+                Ok((
+                    effective_is_in,
+                    amt.abs(),
+                    other_acct,
+                    other_name,
+                    reversal_tag,
+                ))
             })(),
             TableMode::SingleAccountSplitAmt => (|| {
                 let inc = parse_amount_cell(get_cell(inc_col), plan.amount_unit)
@@ -433,9 +566,19 @@ pub fn materialize(
                     .map_err(|(c, d)| ("支出/借方金额", c, get_text(exp_col), d))?;
                 let inc_nz = inc.filter(|&v| v != 0);
                 let exp_nz = exp.filter(|&v| v != 0);
-                let (is_in, amt) = match (inc_nz, exp_nz) {
-                    (Some(v), None) => (true, v.abs()),
-                    (None, Some(v)) => (false, v.abs()),
+                let (is_in, amt, reversal_tag) = match (inc_nz, exp_nz) {
+                    (Some(v), None) if v > 0 => (true, v, None),
+                    (Some(v), None) => (
+                        false,
+                        v.abs(),
+                        Some(format!("贷方负数({})", format_cents_plain(v))),
+                    ),
+                    (None, Some(v)) if v > 0 => (false, v, None),
+                    (None, Some(v)) => (
+                        true,
+                        v.abs(),
+                        Some(format!("借方负数({})", format_cents_plain(v))),
+                    ),
                     _ => {
                         return Err((
                             "借方/贷方",
@@ -448,7 +591,7 @@ pub fn materialize(
                 let other_acct = parse_account_cell(get_cell(other_acct_col))
                     .map_err(|(c, d)| ("对方账号", c, get_text(other_acct_col), d))?;
                 let other_name = get_text(other_name_col);
-                Ok((is_in, amt, other_acct, other_name))
+                Ok((is_in, amt, other_acct, other_name, reversal_tag))
             })(),
             TableMode::SingleAccountSignedAmt => (|| {
                 let amt = parse_amount_cell(get_cell(amt_col), plan.amount_unit)
@@ -466,46 +609,46 @@ pub fn materialize(
                 let other_acct = parse_account_cell(get_cell(other_acct_col))
                     .map_err(|(c, d)| ("对方账号", c, get_text(other_acct_col), d))?;
                 let other_name = get_text(other_name_col);
-                Ok((is_in, amt.abs(), other_acct, other_name))
+                Ok((is_in, amt.abs(), other_acct, other_name, None))
             })(),
-            TableMode::DualParty => {
-                (|| {
-                    let payer_acct = parse_account_cell(get_cell(payer_acct_col))
-                        .map_err(|(c, d)| ("付款方账号", c, get_text(payer_acct_col), d))?;
-                    let payee_acct = parse_account_cell(get_cell(payee_acct_col))
-                        .map_err(|(c, d)| ("收款方账号", c, get_text(payee_acct_col), d))?;
-                    let payer_name = get_text(payer_name_col);
-                    let payee_name = get_text(payee_name_col);
-                    let amt = if let Some(ac) = amt_col {
-                        parse_amount_cell(row.get(ac), plan.amount_unit)
-                            .map_err(|(c, d)| ("金额", c, get_text(Some(ac)), d))?
-                            .ok_or((
-                                "金额",
-                                "EMPTY_AMOUNT",
-                                get_text(Some(ac)),
-                                "金额为空".into(),
-                            ))?
-                    } else {
-                        return Err((
+            TableMode::DualParty => (|| {
+                let payer_acct = parse_account_cell(get_cell(payer_acct_col))
+                    .map_err(|(c, d)| ("付款方账号", c, get_text(payer_acct_col), d))?;
+                let payee_acct = parse_account_cell(get_cell(payee_acct_col))
+                    .map_err(|(c, d)| ("收款方账号", c, get_text(payee_acct_col), d))?;
+                let payer_name = get_text(payer_name_col);
+                let payee_name = get_text(payee_name_col);
+                let amt = if let Some(ac) = amt_col {
+                    parse_amount_cell(row.get(ac), plan.amount_unit)
+                        .map_err(|(c, d)| ("金额", c, get_text(Some(ac)), d))?
+                        .ok_or((
                             "金额",
                             "EMPTY_AMOUNT",
-                            String::new(),
-                            "双端模式缺少金额列".into(),
-                        ));
-                    };
-                    if amt == 0 {
-                        return Err((
-                            "金额",
-                            "NON_POSITIVE_AMOUNT",
-                            get_text(amt_col),
-                            "金额为零".into(),
-                        ));
-                    }
-                    let (is_in, other_acct, other_name) = if payer_acct == effective_owner
-                        && payee_acct != effective_owner
-                    {
+                            get_text(Some(ac)),
+                            "金额为空".into(),
+                        ))?
+                } else {
+                    return Err((
+                        "金额",
+                        "EMPTY_AMOUNT",
+                        String::new(),
+                        "双端模式缺少金额列".into(),
+                    ));
+                };
+                if amt == 0 {
+                    return Err((
+                        "金额",
+                        "NON_POSITIVE_AMOUNT",
+                        get_text(amt_col),
+                        "金额为零".into(),
+                    ));
+                }
+                let is_self =
+                    |acct: &str| acct == effective_owner || confirmed_cards.contains(acct);
+                let (base_is_in, other_acct, other_name) =
+                    if is_self(&payer_acct) && !is_self(&payee_acct) {
                         (false, payee_acct, payee_name)
-                    } else if payee_acct == effective_owner && payer_acct != effective_owner {
+                    } else if is_self(&payee_acct) && !is_self(&payer_acct) {
                         (true, payer_acct, payer_name)
                     } else if let Some(dc) = dir_col {
                         let raw_dir = get_text(Some(dc));
@@ -522,19 +665,34 @@ pub fn materialize(
                         }
                     } else {
                         return Err((
-                        "付款方/收款方",
-                        "OWNER_MISMATCH_IN_DUAL_PARTY",
-                        format!("付={payer_acct}, 收={payee_acct}"),
-                        format!("付款方与收款方均未唯一匹配本方账号（{effective_owner}），无法判定方向"),
-                    ));
+                            "付款方/收款方",
+                            "OWNER_MISMATCH_IN_DUAL_PARTY",
+                            format!("付={payer_acct}, 收={payee_acct}"),
+                            format!(
+                            "付款方与收款方均未唯一匹配本方账号（{effective_owner}），无法判定方向"
+                        ),
+                        ));
                     };
-                    Ok((is_in, amt.abs(), other_acct, other_name))
-                })()
-            }
+                let (effective_is_in, reversal_tag) = if amt < 0 {
+                    (
+                        !base_is_in,
+                        Some(format!("双端红字({})", format_cents_plain(amt))),
+                    )
+                } else {
+                    (base_is_in, None)
+                };
+                Ok((
+                    effective_is_in,
+                    amt.abs(),
+                    other_acct,
+                    other_name,
+                    reversal_tag,
+                ))
+            })(),
             TableMode::Unknown => unreachable!(),
         };
 
-        let (is_in, amount_cents, other_acct, other_name) = match resolved {
+        let (is_in, amount_cents, other_acct, other_name, reversal_tag) = match resolved {
             Ok(v) => v,
             Err((col, code, raw_val, detail)) => {
                 materialized.push(make_quarantine(col, code, raw_val, detail));
@@ -556,6 +714,9 @@ pub fn materialize(
             }
         };
 
+        let other_bank = get_text(other_bank_col);
+        let extra_clues = build_extra_clues(&row_self_card, &other_bank, reversal_tag.as_deref());
+
         materialized.push(MaterializedRow::Valid(StandardRow {
             trade_date: date.format("%Y-%m-%d").to_string(),
             trade_time: time_opt
@@ -564,10 +725,13 @@ pub fn materialize(
             direction: if is_in { "收".into() } else { "付".into() },
             amount: format_cents_plain(amount_cents),
             balance: bal_cents.map(format_cents_plain).unwrap_or_default(),
+            self_card: row_self_card,
             counter_account: other_acct,
             counter_name: other_name,
+            counter_bank: other_bank,
             bank_ref: get_text(ref_col),
             summary: get_text(summary_col),
+            extra_clues,
             orig_sheet: sheet.name.clone(),
             orig_row: phys_row,
             orig_page: String::new(),
@@ -616,10 +780,15 @@ pub fn materialize(
     meta.insert("查询起日".into(), plan.period_start.trim().to_owned());
     meta.insert("查询止日".into(), plan.period_end.trim().to_owned());
     meta.insert("期初余额".into(), opening_bal_norm);
+    let cards_note = if plan.owner_cards.trim().is_empty() {
+        String::new()
+    } else {
+        format!("，关联卡号={}", plan.owner_cards.trim())
+    };
     meta.insert(
         "完整性依据".into(),
         format!(
-            "引导映射确认（{}，表={}，倒序重排={}，排除尾行={}）",
+            "引导映射确认（{}，表={}，倒序重排={}，排除尾行={}{cards_note}）",
             analysis.workbook.kind.label(),
             sheet.name,
             if plan.reverse_order { "是" } else { "否" },
@@ -636,6 +805,12 @@ pub fn materialize(
         warnings: analysis.workbook.warnings.clone(),
         excluded_footer_count: analysis.excluded_footer_rows.len(),
     })
+}
+
+fn is_reversal_text(s: &str) -> bool {
+    ["冲正", "抹账", "抹帐", "红字", "冲销", "反交易"]
+        .iter()
+        .any(|k| s.contains(k))
 }
 
 fn make_raw_line(row: &[CellVal], headers: &[String]) -> String {

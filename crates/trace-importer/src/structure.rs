@@ -48,9 +48,13 @@ pub struct MetaItem {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExtractedMeta {
     pub owner_account: Option<MetaItem>,
+    pub owner_account_is_master: bool,
     pub owner_card: Option<MetaItem>,
+    pub owner_cards: Vec<MetaItem>,
     pub owner_name: Option<MetaItem>,
+    pub customer_id: Option<MetaItem>,
     pub bank_name: Option<MetaItem>,
+    pub id_type: Option<MetaItem>,
     pub id_number_masked: Option<MetaItem>,
     pub currency: Option<MetaItem>,
     pub period_start: Option<MetaItem>,
@@ -61,7 +65,37 @@ pub struct ExtractedMeta {
 
 impl ExtractedMeta {
     pub fn preferred_owner(&self) -> Option<&MetaItem> {
-        self.owner_account.as_ref().or(self.owner_card.as_ref())
+        self.owner_account
+            .as_ref()
+            .or(self.owner_card.as_ref())
+            .or_else(|| self.owner_cards.first())
+    }
+
+    pub fn push_card(&mut self, value: String, source: String) {
+        let v = value.trim();
+        if v.is_empty() {
+            return;
+        }
+        if self.owner_card.is_none() {
+            self.owner_card = Some(MetaItem {
+                value: v.to_owned(),
+                source: source.clone(),
+            });
+        }
+        if !self.owner_cards.iter().any(|c| c.value == v) {
+            self.owner_cards.push(MetaItem {
+                value: v.to_owned(),
+                source,
+            });
+        }
+    }
+
+    pub fn formatted_cards(&self) -> String {
+        self.owner_cards
+            .iter()
+            .map(|c| c.value.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -261,7 +295,9 @@ pub fn detect_header_row(sheet: &RawSheet) -> Option<DetectedHeader> {
         let has_money = roles.contains(&FieldRole::Amount)
             || roles.contains(&FieldRole::IncomeAmount)
             || roles.contains(&FieldRole::ExpenseAmount);
-        if !(has_date && has_money) && matched_cols < 4 {
+        // 流水明细表必须具备「交易日期」且具备「交易金额/借贷分列」；
+        // 防止把含 20+ 列的 Sheet1 开户信息横表误判为流水表。
+        if !(has_date && has_money) {
             continue;
         }
 
@@ -318,7 +354,8 @@ fn assign_meta_kv(meta: &mut ExtractedMeta, key_raw: &str, val_raw: &str, source
     let key = key_raw
         .trim()
         .trim_end_matches([':', '：', ' ', '\t'])
-        .replace([' ', '\t', '\u{3000}'], "");
+        .replace([' ', '\t', '\u{3000}'], "")
+        .replace('帐', "账");
     let val = val_raw.trim();
     if key.is_empty() || val.is_empty() {
         return;
@@ -333,29 +370,64 @@ fn assign_meta_kv(meta: &mut ExtractedMeta, key_raw: &str, val_raw: &str, source
         }
     };
 
+    // 显式「借记卡主账户账号 / 主账户账号 / 主账号 / 母账号」优先级最高：
+    // 部分银行在 Sheet1 里把银行卡号写在「账号」列，把真正的活期主账号写在「借记卡主账户账号」列；
+    // 若同时存在，自动将后者提为主账号，将原「账号」降为关联卡号并明确提示人工复核。
     if matches!(
         key.as_str(),
+        "借记卡主账户账号" | "主账户账号" | "主账号" | "活期主账号" | "母账号"
+    ) {
+        if !meta.owner_account_is_master {
+            if let Some(prev) = meta.owner_account.take() {
+                if prev.value != val {
+                    meta.push_card(prev.value.clone(), prev.source.clone());
+                    meta.notes.push(format!(
+                        "检测到同时存在「{key}」与普通「账号」，已将「{key}」({val}) 设为主账号，原「账号」({}) 列为关联卡号，请人工复核",
+                        prev.value
+                    ));
+                }
+            }
+            meta.owner_account = Some(MetaItem {
+                value: val.to_owned(),
+                source: source.to_owned(),
+            });
+            meta.owner_account_is_master = true;
+        }
+    } else if matches!(
+        key.as_str(),
         "账号"
-            | "帐号"
             | "本方账号"
-            | "本方帐号"
             | "账户账号"
             | "客户账号"
-            | "客户帐号"
             | "账户号"
             | "活期账号"
-            | "主账号"
             | "账户"
             | "账/卡号"
             | "账号/卡号"
             | "查询账号"
+            | "被查询账号"
+            | "银行账号"
     ) {
-        set_if_empty(&mut meta.owner_account, val.to_owned());
+        if meta.owner_account_is_master {
+            if meta.owner_account.as_ref().is_none_or(|m| m.value != val) {
+                meta.push_card(val.to_owned(), source.to_owned());
+            }
+        } else {
+            set_if_empty(&mut meta.owner_account, val.to_owned());
+        }
     } else if matches!(
         key.as_str(),
-        "卡号" | "本方卡号" | "银行卡号" | "借记卡号" | "关联卡号" | "查询卡号"
+        "卡号"
+            | "本方卡号"
+            | "交易卡号"
+            | "银行卡号"
+            | "借记卡号"
+            | "借记卡卡号"
+            | "关联卡号"
+            | "查询卡号"
+            | "被查询卡号"
     ) {
-        set_if_empty(&mut meta.owner_card, val.to_owned());
+        meta.push_card(val.to_owned(), source.to_owned());
     } else if matches!(
         key.as_str(),
         "户名"
@@ -363,18 +435,35 @@ fn assign_meta_kv(meta: &mut ExtractedMeta, key_raw: &str, val_raw: &str, source
             | "客户名称"
             | "客户姓名"
             | "账户名称"
-            | "帐户名称"
             | "开户名称"
             | "姓名"
             | "单位名称"
+            | "持卡人"
             | "持卡人姓名"
+            | "被查询人"
+            | "被查询人姓名"
+            | "被查询人名称"
+            | "被查询客户"
+            | "开户人"
+            | "开户人姓名"
+            | "户主"
     ) {
         set_if_empty(&mut meta.owner_name, val.to_owned());
+    } else if matches!(key.as_str(), "客户编号" | "客户号" | "核心客户号") {
+        set_if_empty(&mut meta.customer_id, val.to_owned());
     } else if matches!(
         key.as_str(),
-        "开户行" | "开户银行" | "开户网点" | "开户机构" | "所属银行"
+        "开户行"
+            | "开户银行"
+            | "开户网点"
+            | "开户机构"
+            | "开户机构名称"
+            | "开户机构名"
+            | "所属银行"
     ) {
         set_if_empty(&mut meta.bank_name, val.to_owned());
+    } else if matches!(key.as_str(), "证件类型" | "证照类型") {
+        set_if_empty(&mut meta.id_type, val.to_owned());
     } else if matches!(
         key.as_str(),
         "身份证号" | "身份证号码" | "证件号码" | "证件号" | "统一社会信用代码"
@@ -444,30 +533,35 @@ pub fn extract_meta_from_rows(
 ) {
     let limit = end_row_exclusive.min(sheet.rows.len());
 
-    // 1. 先检查横表形态（例如开户信息表第 1 行是列头「户名 | 账号 | 卡号 | 身份证号」，第 2 行是对应值）
+    // 1. 先检查横表形态（例如开户信息表第 1 行是列头「账户名称 | 证件类型 | 证件号码 | 账号 | 借记卡主账户账号 | 开户机构名称」，第 2 行起为数据）
     if limit >= 2 {
         for r in 0..limit.saturating_sub(1) {
             let hdr_cells: Vec<String> = sheet.rows[r].iter().map(CellVal::display_text).collect();
-            let val_cells: Vec<String> = sheet.rows[r + 1]
-                .iter()
-                .map(CellVal::display_text)
-                .collect();
             let acct_hdr_hits = hdr_cells
                 .iter()
                 .filter(|k| {
-                    let kk = k.trim().replace([' ', '\u{3000}'], "");
+                    let kk = k.trim().replace([' ', '\u{3000}'], "").replace('帐', "账");
                     matches!(
                         kk.as_str(),
                         "账号"
-                            | "帐号"
                             | "本方账号"
+                            | "借记卡主账户账号"
+                            | "主账户账号"
+                            | "主账号"
                             | "卡号"
+                            | "交易卡号"
                             | "户名"
                             | "客户名称"
+                            | "账户名称"
+                            | "被查询人"
+                            | "证件类型"
                             | "身份证号"
                             | "身份证号码"
                             | "证件号码"
+                            | "客户编号"
                             | "开户行"
+                            | "开户机构名称"
+                            | "账户类型"
                             | "币种"
                             | "查询起日"
                             | "查询止日"
@@ -476,19 +570,28 @@ pub fn extract_meta_from_rows(
                 })
                 .count();
             if acct_hdr_hits >= 2 {
-                let src = format!("{}!第{}行", sheet.name, sheet.physical_row(r + 1));
-                for (c, k) in hdr_cells.iter().enumerate() {
-                    if let Some(v) = val_cells.get(c) {
-                        if !v.trim().is_empty() {
-                            assign_meta_kv(meta, k, v, &src);
+                let data_end = (r + 21).min(limit);
+                for dr in (r + 1)..data_end {
+                    let val_cells: Vec<String> =
+                        sheet.rows[dr].iter().map(CellVal::display_text).collect();
+                    if val_cells.iter().all(|s| s.trim().is_empty()) {
+                        continue;
+                    }
+                    let src = format!("{}!第{}行", sheet.name, sheet.physical_row(dr));
+                    for (c, k) in hdr_cells.iter().enumerate() {
+                        if let Some(v) = val_cells.get(c) {
+                            if !v.trim().is_empty() {
+                                assign_meta_kv(meta, k, v, &src);
+                            }
                         }
                     }
                 }
+                return;
             }
         }
     }
 
-    // 2. 逐行扫描同格「键：值」或邻格 `[键, 值]`
+    // 2. 逐行扫描同格「键：值」（含单格多组键值对）或邻格 `[键, (可选空合并格), 值]`
     for r in 0..limit {
         let row = &sheet.rows[r];
         let src = format!("{}!第{}行", sheet.name, sheet.physical_row(r));
@@ -499,22 +602,42 @@ pub fn extract_meta_from_rows(
                 c += 1;
                 continue;
             }
-            // 同格内多个以空格或分号分隔的 "键：值"，或者单个 "键：值"
-            if let Some((k, v)) = split_inline_kv(&text) {
-                if !v.is_empty() {
-                    assign_meta_kv(meta, k, v, &src);
+            // 同格内多个以连续空格/分号/制表符分隔的 "键：值"，或者单个 "键：值"
+            let pairs = split_multi_inline_kv(&text);
+            if !pairs.is_empty() {
+                let mut matched_any = false;
+                for (k, v) in pairs {
+                    if !v.is_empty() {
+                        assign_meta_kv(meta, k, v, &src);
+                        matched_any = true;
+                    }
+                }
+                if matched_any {
                     c += 1;
                     continue;
                 }
             }
-            // 相邻非空单元格作值
-            if let Some(next_val) = row.get(c + 1).map(CellVal::display_text) {
-                if !next_val.is_empty() && split_inline_kv(&next_val).is_none() {
+            // 相邻非空单元格（允许跳过 1 个因合并单元格产生的空列）作值
+            let next_val_opt = row
+                .get(c + 1)
+                .map(CellVal::display_text)
+                .filter(|s| !s.is_empty())
+                .map(|v| (c + 1, v))
+                .or_else(|| {
+                    row.get(c + 2)
+                        .map(CellVal::display_text)
+                        .filter(|s| !s.is_empty())
+                        .map(|v| (c + 2, v))
+                });
+            if let Some((val_col, next_val)) = next_val_opt {
+                if split_inline_kv(&next_val).is_none() {
                     let before = (
-                        meta.owner_account.is_some(),
-                        meta.owner_card.is_some(),
+                        meta.owner_account.clone(),
+                        meta.owner_cards.len(),
                         meta.owner_name.is_some(),
+                        meta.customer_id.is_some(),
                         meta.bank_name.is_some(),
+                        meta.id_type.is_some(),
                         meta.id_number_masked.is_some(),
                         meta.currency.is_some(),
                         meta.period_start.is_some(),
@@ -523,10 +646,12 @@ pub fn extract_meta_from_rows(
                     );
                     assign_meta_kv(meta, &text, &next_val, &src);
                     let after = (
-                        meta.owner_account.is_some(),
-                        meta.owner_card.is_some(),
+                        meta.owner_account.clone(),
+                        meta.owner_cards.len(),
                         meta.owner_name.is_some(),
+                        meta.customer_id.is_some(),
                         meta.bank_name.is_some(),
+                        meta.id_type.is_some(),
                         meta.id_number_masked.is_some(),
                         meta.currency.is_some(),
                         meta.period_start.is_some(),
@@ -534,7 +659,7 @@ pub fn extract_meta_from_rows(
                         meta.opening_balance.is_some(),
                     );
                     if before != after {
-                        c += 2;
+                        c = val_col + 1;
                         continue;
                     }
                 }
@@ -542,6 +667,32 @@ pub fn extract_meta_from_rows(
             c += 1;
         }
     }
+}
+
+fn split_multi_inline_kv(s: &str) -> Vec<(&str, &str)> {
+    let colon_count = s.matches('：').count() + s.matches(':').count();
+    if colon_count == 0 {
+        return Vec::new();
+    }
+    if colon_count == 1 {
+        return split_inline_kv(s).into_iter().collect();
+    }
+    // 先按分号/竖线/制表符或双空格切分，再逐段提取 键：值
+    let mut out = Vec::new();
+    for seg in s.split([';', '；', '|', '\t']) {
+        for sub in seg.split("  ") {
+            let trimmed = sub.trim();
+            if let Some((k, v)) = split_inline_kv(trimmed) {
+                out.push((k, v));
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(pair) = split_inline_kv(s) {
+            out.push(pair);
+        }
+    }
+    out
 }
 
 fn split_inline_kv(s: &str) -> Option<(&str, &str)> {
@@ -660,17 +811,36 @@ pub fn classify_sheets(wb: &RawWorkbook) -> (Vec<SheetSummary>, usize, Extracted
 }
 
 pub fn merge_meta(target: &mut ExtractedMeta, src: &ExtractedMeta) {
-    if target.owner_account.is_none() {
+    if src.owner_account_is_master && !target.owner_account_is_master {
+        if let Some(prev) = target.owner_account.take() {
+            if src
+                .owner_account
+                .as_ref()
+                .is_none_or(|m| m.value != prev.value)
+            {
+                target.push_card(prev.value, prev.source);
+            }
+        }
         target.owner_account = src.owner_account.clone();
+        target.owner_account_is_master = true;
+    } else if target.owner_account.is_none() {
+        target.owner_account = src.owner_account.clone();
+        target.owner_account_is_master = src.owner_account_is_master;
     }
-    if target.owner_card.is_none() {
-        target.owner_card = src.owner_card.clone();
+    for card in &src.owner_cards {
+        target.push_card(card.value.clone(), card.source.clone());
     }
     if target.owner_name.is_none() {
         target.owner_name = src.owner_name.clone();
     }
+    if target.customer_id.is_none() {
+        target.customer_id = src.customer_id.clone();
+    }
     if target.bank_name.is_none() {
         target.bank_name = src.bank_name.clone();
+    }
+    if target.id_type.is_none() {
+        target.id_type = src.id_type.clone();
     }
     if target.id_number_masked.is_none() {
         target.id_number_masked = src.id_number_masked.clone();
@@ -686,6 +856,11 @@ pub fn merge_meta(target: &mut ExtractedMeta, src: &ExtractedMeta) {
     }
     if target.opening_balance.is_none() {
         target.opening_balance = src.opening_balance.clone();
+    }
+    for note in &src.notes {
+        if !target.notes.contains(note) {
+            target.notes.push(note.clone());
+        }
     }
 }
 

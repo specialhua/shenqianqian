@@ -5,8 +5,8 @@ use crate::normalize::{
 };
 use crate::reader::{col_letter, CellVal, RawSheet, RawWorkbook};
 use crate::schema::{
-    blocked_header_reason, match_header_roles, normalize_header, AmountUnit, FieldRole, RuleTier,
-    RULES_VERSION,
+    blocked_header_reason, is_extra_clue_header, match_header_roles, normalize_currency,
+    normalize_header, AmountUnit, FieldRole, RuleTier, RULES_VERSION,
 };
 use crate::structure::{
     classify_sheets, detect_footer_rows, detect_header_row, extract_meta_from_rows, merge_meta,
@@ -77,6 +77,7 @@ pub struct MappingConflict {
 pub struct MappingPlan {
     pub sheet_index: usize,
     pub owner_account: String,
+    pub owner_cards: String,
     pub owner_name: String,
     pub currency: String,
     pub period_start: String,
@@ -86,6 +87,17 @@ pub struct MappingPlan {
     pub reverse_order: bool,
     pub amount_unit: AmountUnit,
     pub column_overrides: BTreeMap<FieldRole, Option<usize>>,
+}
+
+impl MappingPlan {
+    pub fn parsed_cards(&self) -> Vec<String> {
+        self.owner_cards
+            .split([',', '，', ';', '；', ' '])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -101,7 +113,12 @@ pub struct ImportAnalysis {
     pub data_end_exclusive: usize,
     pub headers: Vec<String>,
     pub blocked_columns: Vec<(usize, String, String)>,
+    pub extra_clue_columns: Vec<(usize, String)>,
     pub extracted_meta: ExtractedMeta,
+    pub distinct_self_accounts: Vec<String>,
+    pub distinct_self_cards: Vec<String>,
+    pub blank_self_card_rows: usize,
+    pub distinct_currencies: Vec<String>,
     pub mode: TableMode,
     pub mappings: Vec<ColumnMapping>,
     pub conflicts: Vec<MappingConflict>,
@@ -167,32 +184,136 @@ impl ImportAnalysis {
             0
         };
 
-        // 如果抬头和开户信息页都没有本方账号，尝试从本方账号列抽样出唯一账号供核对
-        if extracted_meta.preferred_owner().is_none() {
-            if let Some(self_col) = mappings
+        // 抽样统计流水表中的本方账号、本方卡号、本方户名、币种，补齐主体身份候选并检测混表风险
+        let mut distinct_self_accounts = Vec::new();
+        let mut distinct_self_cards = Vec::new();
+        let mut blank_self_card_rows = 0usize;
+        let mut distinct_currencies = Vec::new();
+        let data_rows = sheet
+            .rows
+            .get(data_start_idx..data_end_exclusive)
+            .unwrap_or(&[]);
+
+        if let Some(self_col) = mappings
+            .iter()
+            .find(|m| m.role == FieldRole::SelfAccount)
+            .and_then(|m| m.col_idx)
+        {
+            let mut set = std::collections::BTreeSet::new();
+            for row in data_rows {
+                if let Some(CellVal::Text(s)) = row.get(self_col) {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        set.insert(t.to_owned());
+                    }
+                }
+            }
+            distinct_self_accounts = set.into_iter().collect();
+            if extracted_meta.owner_account.is_none() && distinct_self_accounts.len() == 1 {
+                extracted_meta.owner_account = Some(crate::structure::MetaItem {
+                    value: distinct_self_accounts[0].clone(),
+                    source: format!("{}!{}列", sheet.name, col_letter(self_col)),
+                });
+            }
+        }
+
+        if let Some(card_col) = mappings
+            .iter()
+            .find(|m| m.role == FieldRole::SelfCard)
+            .and_then(|m| m.col_idx)
+        {
+            let mut set = std::collections::BTreeSet::new();
+            for row in data_rows {
+                if row.iter().all(CellVal::is_empty) {
+                    continue;
+                }
+                let txt = row
+                    .get(card_col)
+                    .map(CellVal::display_text)
+                    .unwrap_or_default();
+                if txt.is_empty() || txt == "-" || txt == "--" {
+                    blank_self_card_rows += 1;
+                } else {
+                    set.insert(txt);
+                }
+            }
+            distinct_self_cards = set.into_iter().collect();
+            let src = format!("{}!{}列", sheet.name, col_letter(card_col));
+            for card in &distinct_self_cards {
+                if extracted_meta
+                    .owner_account
+                    .as_ref()
+                    .is_none_or(|a| &a.value != card)
+                {
+                    extracted_meta.push_card(card.clone(), src.clone());
+                }
+            }
+        }
+
+        if extracted_meta.owner_name.is_none() {
+            if let Some(name_col) = mappings
                 .iter()
-                .find(|m| m.role == FieldRole::SelfAccount)
+                .find(|m| m.role == FieldRole::SelfName)
                 .and_then(|m| m.col_idx)
             {
-                let mut distinct = std::collections::BTreeSet::new();
-                for row in &sheet.rows[data_start_idx..data_end_exclusive] {
-                    if let Some(CellVal::Text(s)) = row.get(self_col) {
+                let mut set = std::collections::BTreeSet::new();
+                for row in data_rows {
+                    if let Some(CellVal::Text(s)) = row.get(name_col) {
                         let t = s.trim();
                         if !t.is_empty() {
-                            distinct.insert(t.to_owned());
-                            if distinct.len() > 2 {
+                            set.insert(t.to_owned());
+                            if set.len() > 2 {
                                 break;
                             }
                         }
                     }
                 }
-                if distinct.len() == 1 {
-                    let only = distinct.into_iter().next().unwrap();
-                    extracted_meta.owner_account = Some(crate::structure::MetaItem {
-                        value: only,
-                        source: format!("{}!{}列", sheet.name, col_letter(self_col)),
+                if set.len() == 1 {
+                    extracted_meta.owner_name = Some(crate::structure::MetaItem {
+                        value: set.into_iter().next().unwrap(),
+                        source: format!("{}!{}列", sheet.name, col_letter(name_col)),
                     });
                 }
+            }
+        }
+
+        if let Some(curr_col) = mappings
+            .iter()
+            .find(|m| m.role == FieldRole::Currency)
+            .and_then(|m| m.col_idx)
+        {
+            let mut set = std::collections::BTreeSet::new();
+            for row in data_rows {
+                let txt = row
+                    .get(curr_col)
+                    .map(CellVal::display_text)
+                    .unwrap_or_default();
+                if !txt.is_empty() {
+                    set.insert(normalize_currency(&txt));
+                }
+            }
+            distinct_currencies = set.into_iter().collect();
+            if extracted_meta.currency.is_none() && distinct_currencies.len() == 1 {
+                extracted_meta.currency = Some(crate::structure::MetaItem {
+                    value: distinct_currencies[0].clone(),
+                    source: format!("{}!{}列", sheet.name, col_letter(curr_col)),
+                });
+            }
+        }
+
+        // 收集未被核心列占用、但对审计查证有高价值的扩展线索列（如渠道、商户、第三方订单号、扩充备注、IP/MAC、对方行号等）
+        let mapped_cols: std::collections::BTreeSet<usize> =
+            mappings.iter().filter_map(|m| m.col_idx).collect();
+        let blocked_idx: std::collections::BTreeSet<usize> =
+            blocked_columns.iter().map(|(i, _, _)| *i).collect();
+        let mut extra_clue_columns = Vec::new();
+        for (idx, h) in headers.iter().enumerate() {
+            if h.trim().is_empty() || mapped_cols.contains(&idx) || blocked_idx.contains(&idx) {
+                continue;
+            }
+            let norm = normalize_header(h);
+            if is_extra_clue_header(&norm) {
+                extra_clue_columns.push((idx, h.clone()));
             }
         }
 
@@ -212,7 +333,12 @@ impl ImportAnalysis {
             data_end_exclusive,
             headers,
             blocked_columns,
+            extra_clue_columns,
             extracted_meta,
+            distinct_self_accounts,
+            distinct_self_cards,
+            blank_self_card_rows,
+            distinct_currencies,
             mode,
             mappings,
             conflicts,
@@ -229,6 +355,14 @@ impl ImportAnalysis {
             .preferred_owner()
             .map(|m| m.value.clone())
             .unwrap_or_default();
+        let owner_cards = self
+            .extracted_meta
+            .owner_cards
+            .iter()
+            .filter(|c| c.value != owner_account)
+            .map(|c| c.value.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         let owner_name = self
             .extracted_meta
             .owner_name
@@ -262,6 +396,7 @@ impl ImportAnalysis {
         MappingPlan {
             sheet_index: self.selected_sheet,
             owner_account,
+            owner_cards,
             owner_name,
             currency,
             period_start,
@@ -357,7 +492,7 @@ impl ImportAnalysis {
             ));
         }
 
-        s.push_str("\n2. 自动提取的本方与来源信息（可人工补正）：\n");
+        s.push_str("\n2. 主体与账簿身份核对（请核对主账号、关联卡号与户名，可人工补正）：\n");
         let show_meta = |label: &str, val: &str, item: Option<&crate::structure::MetaItem>| {
             if val.is_empty() {
                 format!("  - {label}：（未识别，请手动填写）\n")
@@ -372,7 +507,7 @@ impl ImportAnalysis {
             }
         };
         s.push_str(&show_meta(
-            "本方账号",
+            "本方主账号/账簿标识",
             &plan.owner_account,
             self.extracted_meta.preferred_owner(),
         ));
@@ -381,24 +516,71 @@ impl ImportAnalysis {
             &plan.owner_name,
             self.extracted_meta.owner_name.as_ref(),
         ));
-        if let Some(card) = &self.extracted_meta.owner_card {
-            if card.value != plan.owner_account {
+        if !plan.owner_cards.trim().is_empty() {
+            let srcs: Vec<String> = self
+                .extracted_meta
+                .owner_cards
+                .iter()
+                .map(|c| format!("{}[{}]", c.value, c.source))
+                .collect();
+            if srcs.is_empty() {
                 s.push_str(&format!(
-                    "  - 关联卡号：{}  [来源：{}]\n",
-                    card.value, card.source
+                    "  - 关联卡号（1账号→N卡号）：{}  [人工填写]\n",
+                    plan.owner_cards.trim()
+                ));
+            } else {
+                s.push_str(&format!(
+                    "  - 关联卡号（1账号→N卡号）：{}  [自动识别：{}]\n",
+                    plan.owner_cards.trim(),
+                    srcs.join(" ; ")
                 ));
             }
         }
+        if self.blank_self_card_rows > 0 {
+            s.push_str(&format!(
+                "  - 无卡/空卡号流水：{} 行（如结息、计息、账户费用等，已保留归属主账号并标记为「卡号=(无卡/主账户)」，不会漏账）\n",
+                self.blank_self_card_rows
+            ));
+        }
+        if let Some(cid) = &self.extracted_meta.customer_id {
+            s.push_str(&format!(
+                "  - 客户编号：{}  [来源：{}]\n",
+                cid.value, cid.source
+            ));
+        }
         if let Some(bank) = &self.extracted_meta.bank_name {
             s.push_str(&format!(
-                "  - 开户行：{}  [来源：{}]\n",
+                "  - 开户机构：{}  [来源：{}]\n",
                 bank.value, bank.source
             ));
         }
         if let Some(id_masked) = &self.extracted_meta.id_number_masked {
+            let id_kind = self
+                .extracted_meta
+                .id_type
+                .as_ref()
+                .map(|t| t.value.as_str())
+                .unwrap_or("证件");
             s.push_str(&format!(
-                "  - 证件号(仅核验脱敏展示)：{}  [来源：{}]\n",
+                "  - {id_kind}(仅核验脱敏展示)：{}  [来源：{}]\n",
                 id_masked.value, id_masked.source
+            ));
+        }
+        for note in &self.extracted_meta.notes {
+            s.push_str(&format!("  * 身份提示：{note}\n"));
+        }
+        if self.distinct_self_accounts.len() > 1 {
+            s.push_str(&format!(
+                "  ! 混表提醒：明细中检测到 {} 个不同本方账号（{}），请核实是否含多个子账户\n",
+                self.distinct_self_accounts.len(),
+                self.distinct_self_accounts.join(" / ")
+            ));
+        }
+        if self.distinct_currencies.len() > 1 {
+            s.push_str(&format!(
+                "  ! 多币种提醒：明细中检测到 {} 种币种（{}），首版仅支持单币种 CNY\n",
+                self.distinct_currencies.len(),
+                self.distinct_currencies.join(" / ")
             ));
         }
         s.push_str(&format!(
@@ -491,6 +673,19 @@ impl ImportAnalysis {
                     cands.join(" / ")
                 ));
             }
+        }
+
+        if !self.extra_clue_columns.is_empty() {
+            let clue_names: Vec<String> = self
+                .extra_clue_columns
+                .iter()
+                .map(|(i, h)| format!("第{}列「{}」", i + 1, h))
+                .collect();
+            s.push_str(&format!(
+                "\n【已自动保留的扩展审计线索列：{} 列（随原行入库，不丢弃）】\n  {}\n",
+                self.extra_clue_columns.len(),
+                clue_names.join("、")
+            ));
         }
 
         if !self.blocked_columns.is_empty() {

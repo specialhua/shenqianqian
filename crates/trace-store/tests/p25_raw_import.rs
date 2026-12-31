@@ -113,6 +113,157 @@ fn raw_multisheet_xlsx_normalizes_passes_p2_check_deduplicates_and_roundtrips() 
 }
 
 #[test]
+fn split_card_account_and_extra_clues_persist_into_store_notes_and_exported_xlsx() {
+    let raw_path = tmp_path("split-card-clues.xlsx");
+    let mut wb = Workbook::new();
+    let s1 = wb.add_worksheet();
+    s1.set_name("账户信息").unwrap();
+    for (c, (k, v)) in [
+        ("账户名称", "合成户主甲"),
+        ("账号", "6228480000000009999"),
+        ("借记卡主账户账号", "110000000000009999"),
+        ("币种", "人民币"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        s1.write_string(0, c as u16, *k).unwrap();
+        s1.write_string(1, c as u16, *v).unwrap();
+    }
+    let s2 = wb.add_worksheet();
+    s2.set_name("交易明细").unwrap();
+    let hdr = [
+        "交易日期",
+        "账号",
+        "交易卡号",
+        "借贷方向",
+        "交易金额",
+        "账户余额",
+        "对方账号",
+        "对方户名",
+        "对方行名",
+        "摘要",
+        "交易渠道",
+        "扩充备注",
+        "商户名称",
+        "IP地址",
+    ];
+    for (c, h) in hdr.iter().enumerate() {
+        s2.write_string(0, c as u16, *h).unwrap();
+    }
+    let row1 = [
+        "2025-06-01",
+        "6228480000000009999",
+        "6228480000000009999",
+        "贷",
+        "50000.00",
+        "50000.00",
+        "ACCT-F",
+        "财政",
+        "示例行",
+        "补助",
+        "网银",
+        "财政专项",
+        "示例商户",
+        "10.1.1.1",
+    ];
+    for (c, v) in row1.iter().enumerate() {
+        s2.write_string(1, c as u16, *v).unwrap();
+    }
+    wb.save(&raw_path).unwrap();
+
+    let analysis = analyze_file(&raw_path, None).unwrap();
+    let plan = analysis.default_plan();
+    assert_eq!(plan.owner_account, "110000000000009999");
+    assert_eq!(plan.owner_cards, "6228480000000009999");
+    let std_wb = materialize(&analysis, &plan).unwrap();
+    let ImportOutcome::Ready(batch) = inspect_standard_workbook(&std_wb) else {
+        panic!("expected Ready batch");
+    };
+    assert_eq!(batch.rows.len(), 1);
+    let note = &batch.rows[0].note;
+    assert!(note.contains("卡号=6228480000000009999"));
+    assert!(note.contains("对方行=示例行"));
+    assert!(note.contains("交易渠道=网银"));
+    assert!(note.contains("扩充备注=财政专项"));
+    assert!(note.contains("商户名称=示例商户"));
+    assert!(note.contains("IP地址=10.1.1.1"));
+
+    let exported = tmp_path("split-card-clues.standard.xlsx");
+    std_wb.export_standard_xlsx(&exported).unwrap();
+    let ImportOutcome::Ready(re_batch) = inspect(&exported, false) else {
+        panic!("exported standard xlsx with extra clues must pass strict P2 inspect()");
+    };
+    assert!(re_batch.rows[0].note.contains("扩展线索"));
+    assert!(re_batch.rows[0].note.contains("商户名称=示例商户"));
+
+    let _ = std::fs::remove_file(&raw_path);
+    let _ = std::fs::remove_file(&exported);
+}
+
+#[test]
+fn blank_card_interest_rows_and_red_ink_reversals_pass_balance_proof() {
+    // 1. 单账号下 2 张卡号 + 1 行空卡号结息流水 + 1 笔借方冲正(-5000: 10000 -> 15000) + 1 笔贷方冲正(-2000: 15000 -> 13000)
+    let csv = "\
+本方账号,110000000000001234,本方户名,合成户主乙\n\
+交易日期,交易卡号,借贷方向,交易金额,账户余额,对方账号,摘要\n\
+2025-06-01,6228000000000001111,贷,15000.00,15000.00,ACCT-F,财政入账\n\
+2025-06-02,6228000000000002222,借,5000.00,10000.00,ACCT-B,原支出\n\
+2025-06-02,6228000000000002222,借,-5000.00,15000.00,ACCT-B,冲正\n\
+2025-06-03,6228000000000001111,贷,-2000.00,13000.00,ACCT-F,贷方冲正\n\
+2025-06-21,,贷,12.34,13012.34,,季度结息\n";
+    let p = tmp_path("blank-card-and-reversal.csv");
+    std::fs::write(&p, csv).unwrap();
+
+    let analysis = analyze_file(&p, None).unwrap();
+    assert_eq!(analysis.distinct_self_cards.len(), 2);
+    assert_eq!(analysis.blank_self_card_rows, 1);
+    let plan = analysis.default_plan();
+    let report = analysis.format_report(&plan);
+    assert!(report.contains("无卡/空卡号流水：1 行"));
+
+    let std_wb = materialize(&analysis, &plan).unwrap();
+    let ImportOutcome::Ready(batch) = inspect_standard_workbook(&std_wb) else {
+        panic!(
+            "expected Ready batch with passing balance proof on reversals and blank-card interest"
+        );
+    };
+    assert_eq!(batch.rows.len(), 5);
+    assert!(!batch.summary.balance_chain_unverified);
+    // 第3行：借方红字冲正 -> 实际资金回冲（收 5000，余额 10000 -> 15000）
+    assert_eq!(batch.rows[2].dst, "110000000000001234");
+    assert_eq!(batch.rows[2].amount, 500_000);
+    assert!(batch.rows[2].note.contains("冲正红字=借方负数(-5000.00)"));
+    // 第4行：贷方红字冲正 -> 实际资金减少（付 2000，余额 15000 -> 13000）
+    assert_eq!(batch.rows[3].src, "110000000000001234");
+    assert_eq!(batch.rows[3].amount, 200_000);
+    assert!(batch.rows[3].note.contains("冲正红字=贷方负数(-2000.00)"));
+    // 第5行：空卡号结息 -> 明确标记 卡号=(无卡/主账户)，归属主账号不漏账
+    assert_eq!(batch.rows[4].dst, "110000000000001234");
+    assert!(batch.rows[4].note.contains("卡号=(无卡/主账户)"));
+
+    // 2. 冲正行如果余额确实错账（10000 + 5000 应为 15000，实值为 14000），仍必须触发 BALANCE_BREAK 全批暂缓
+    let csv_bad = "\
+本方账号,110000000000001234\n\
+交易日期,借贷方向,交易金额,账户余额,对方账号,摘要\n\
+2025-06-01,贷,10000.00,10000.00,ACCT-F,入账\n\
+2025-06-02,借,-5000.00,14000.00,ACCT-B,冲正\n";
+    let p_bad = tmp_path("bad-reversal.csv");
+    std::fs::write(&p_bad, csv_bad).unwrap();
+    let a_bad = analyze_file(&p_bad, None).unwrap();
+    let sw_bad = materialize(&a_bad, &a_bad.default_plan()).unwrap();
+    match inspect_standard_workbook(&sw_bad) {
+        ImportOutcome::Held { issues, .. } => {
+            assert!(issues.iter().any(|i| i.code == "BALANCE_BREAK"));
+        }
+        ImportOutcome::Ready(_) => panic!("expected BALANCE_BREAK on wrong reversal balance"),
+    }
+
+    let _ = std::fs::remove_file(&p);
+    let _ = std::fs::remove_file(&p_bad);
+}
+
+#[test]
 fn raw_csv_with_balance_break_or_formula_triggers_batch_hold() {
     // 1. 余额断点必须触发全批暂缓
     let csv_bad_bal = "\

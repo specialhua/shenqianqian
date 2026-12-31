@@ -1490,10 +1490,14 @@ pub fn inspect_standard_workbook(sw: &trace_importer::StandardWorkbook) -> Impor
                     (own.clone(), sr.counter_account.clone())
                 };
                 let source = format!("{} {} 第{}行", sw.meta["原件编号"], sr.orig_sheet, line);
-                let note = format!(
+                let mut note = format!(
                     "{} {} {} {}",
                     sw.meta["本方户名"], sr.counter_name, sr.summary, sr.bank_ref
                 );
+                if !sr.extra_clues.is_empty() {
+                    note.push_str(" | 线索: ");
+                    note.push_str(&sr.extra_clues);
+                }
                 rows.push(Row {
                     id: format!("{hash}:{line}"),
                     owner: own.clone(),

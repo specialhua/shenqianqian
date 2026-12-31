@@ -31,9 +31,11 @@ pub enum FieldRole {
     ExpenseAmount,
     Balance,
     SelfAccount,
+    SelfCard,
     SelfName,
     CounterAccount,
     CounterName,
+    CounterBank,
     PayerAccount,
     PayerName,
     PayeeAccount,
@@ -44,7 +46,7 @@ pub enum FieldRole {
 }
 
 impl FieldRole {
-    pub const ALL: [FieldRole; 18] = [
+    pub const ALL: [FieldRole; 20] = [
         Self::TradeDate,
         Self::TradeTime,
         Self::Direction,
@@ -53,9 +55,11 @@ impl FieldRole {
         Self::ExpenseAmount,
         Self::Balance,
         Self::SelfAccount,
+        Self::SelfCard,
         Self::SelfName,
         Self::CounterAccount,
         Self::CounterName,
+        Self::CounterBank,
         Self::PayerAccount,
         Self::PayerName,
         Self::PayeeAccount,
@@ -75,9 +79,11 @@ impl FieldRole {
             Self::ExpenseAmount => "支出/借方金额",
             Self::Balance => "交易后余额",
             Self::SelfAccount => "本方账号",
+            Self::SelfCard => "本方卡号",
             Self::SelfName => "本方户名",
             Self::CounterAccount => "对方账号",
             Self::CounterName => "对方户名",
+            Self::CounterBank => "对方开户行",
             Self::PayerAccount => "付款方账号",
             Self::PayerName => "付款方户名",
             Self::PayeeAccount => "收款方账号",
@@ -98,9 +104,11 @@ impl FieldRole {
             Self::ExpenseAmount => "expense",
             Self::Balance => "balance",
             Self::SelfAccount => "self_acct",
+            Self::SelfCard => "self_card",
             Self::SelfName => "self_name",
             Self::CounterAccount => "other_acct",
             Self::CounterName => "other_name",
+            Self::CounterBank => "other_bank",
             Self::PayerAccount => "payer_acct",
             Self::PayerName => "payer_name",
             Self::PayeeAccount => "payee_acct",
@@ -125,8 +133,10 @@ impl FieldRole {
             "收入" | "贷方" => Some(Self::IncomeAmount),
             "支出" | "借方" => Some(Self::ExpenseAmount),
             "余额" => Some(Self::Balance),
-            "本方" => Some(Self::SelfAccount),
+            "本方" | "账号" => Some(Self::SelfAccount),
+            "卡号" | "交易卡号" => Some(Self::SelfCard),
             "对方" | "对手" => Some(Self::CounterAccount),
+            "对方行名" | "开户行" => Some(Self::CounterBank),
             "流水号" | "参考号" => Some(Self::BankRef),
             _ => None,
         }
@@ -273,16 +283,9 @@ pub fn blocked_header_reason(norm: &NormalizedHeader) -> Option<&'static str> {
         }
         if matches!(
             k,
-            "查询账号"
-                | "查询卡号"
-                | "筛选账号"
-                | "操作员"
-                | "柜员"
-                | "柜员号"
-                | "打印人"
-                | "制表人"
+            "查询账号" | "查询卡号" | "筛选账号" | "打印人" | "制表人"
         ) {
-            return Some("查询条件或操作员字段，不作为交易主体列");
+            return Some("查询条件或制表字段，不作为交易主体列");
         }
     }
     None
@@ -513,28 +516,43 @@ pub fn match_header_roles(norm: &NormalizedHeader) -> Vec<(FieldRole, RuleTier)>
     check(
         FieldRole::SelfAccount,
         &[
+            "借记卡主账户账号",
+            "主账户账号",
+            "主账号",
+            "活期主账号",
+            "活期账号",
+            "母账号",
             "本方账号",
-            "本方帐号",
-            "本方卡号",
             "本方账户",
             "本方账卡号",
             "本方",
-            "主账号",
             "交易账号",
-            "交易卡号",
             "客户账号",
-            "客户帐号",
             "本人账号",
-            "本人卡号",
+            "被查询账号",
+            "银行账号",
             "账号",
-            "帐号",
-            "卡号",
             "账卡号",
-            "帐卡号",
             "账号/卡号",
             "卡号/账号",
         ],
         &["主端账号", "调单账号", "公司账号", "账户"],
+    );
+
+    check(
+        FieldRole::SelfCard,
+        &[
+            "交易卡号",
+            "本方卡号",
+            "银行卡号",
+            "借记卡号",
+            "借记卡卡号",
+            "关联卡号",
+            "本人卡号",
+            "被查询卡号",
+            "卡号",
+        ],
+        &["主端卡号", "调单卡号", "已调单卡号"],
     );
 
     check(
@@ -546,11 +564,16 @@ pub fn match_header_roles(norm: &NormalizedHeader) -> Vec<(FieldRole, RuleTier)>
             "客户名称",
             "客户户名",
             "账户名称",
-            "帐户名称",
             "账户名",
             "户名",
+            "被查询人",
+            "被查询人姓名",
+            "被查询人名称",
+            "被查询客户",
+            "持卡人",
+            "持卡人姓名",
         ],
-        &["开户名称", "持卡人姓名"],
+        &["开户名称", "开户人", "开户人姓名", "户主"],
     );
 
     check(
@@ -616,6 +639,23 @@ pub fn match_header_roles(norm: &NormalizedHeader) -> Vec<(FieldRole, RuleTier)>
             "cptyname",
         ],
         &["往来单位", "往来单位名称", "往来单位简称"],
+    );
+
+    check(
+        FieldRole::CounterBank,
+        &[
+            "对方开户行",
+            "对方行名",
+            "对方银行",
+            "对方开户机构",
+            "对方开户网点",
+            "对手开户行",
+            "对手行名",
+            "交易对方开户行",
+            "对方信息/开户行",
+            "交易对方/开户行",
+        ],
+        &["对方行号", "收付方开户行"],
     );
 
     check(
@@ -764,6 +804,61 @@ pub fn match_header_roles(norm: &NormalizedHeader) -> Vec<(FieldRole, RuleTier)>
     );
 
     hits
+}
+
+/// 识别对审计查证有高价值的扩展线索列（如交易渠道、扩充备注、商户名称、第三方订单号、IP/MAC、对方行名/行号、交易机构、柜员号等）。
+/// 这些列不进入核心金额/方向计算，但会随原行完整保留到扩展线索与证据备注中，避免信息流失。
+pub fn is_extra_clue_header(norm: &NormalizedHeader) -> bool {
+    if blocked_header_reason(norm).is_some() {
+        return false;
+    }
+    let keys = [norm.no_parens.as_str(), norm.compact.as_str()];
+    keys.iter().any(|&k| {
+        matches!(
+            k,
+            "扩充备注"
+                | "扩展备注"
+                | "交易渠道"
+                | "交易渠道/方式"
+                | "交易方式"
+                | "业务类型"
+                | "交易类型"
+                | "渠道"
+                | "第三方订单号"
+                | "商户号"
+                | "商户编号"
+                | "商户名称"
+                | "ip地址"
+                | "ip"
+                | "mac地址"
+                | "mac"
+                | "自助设备编号"
+                | "终端号"
+                | "终端编号"
+                | "设备编号"
+                | "交易机构号"
+                | "交易机构名"
+                | "交易机构名称"
+                | "交易网点"
+                | "柜员号"
+                | "柜员"
+                | "操作员"
+                | "对方行名"
+                | "对方行号"
+                | "对方开户行"
+                | "钞汇"
+                | "钞汇标志"
+                | "册号"
+                | "笔号"
+                | "存期"
+                | "活期存款"
+                | "账户类型"
+                | "手续费"
+                | "附言"
+                | "用途"
+                | "备注"
+        )
+    })
 }
 
 /// 识别收/付方向文本。返回 `Some(true)` 表示收款（入账），`Some(false)` 表示付款（出账），

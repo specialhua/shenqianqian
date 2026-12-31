@@ -173,12 +173,16 @@ pub enum Command {
         mapping_seq: u64,
         sheet_index: usize,
         owner_account: String,
+        owner_name: String,
+        owner_cards: String,
         reverse_order: bool,
         override_spec: String,
     },
     ConfirmRawMapping {
         mapping_seq: u64,
         owner_account: String,
+        owner_name: String,
+        owner_cards: String,
         reverse_order: bool,
         override_spec: String,
     },
@@ -186,6 +190,8 @@ pub enum Command {
         mapping_seq: u64,
         out_path: PathBuf,
         owner_account: String,
+        owner_name: String,
+        owner_cards: String,
         reverse_order: bool,
         override_spec: String,
     },
@@ -254,6 +260,8 @@ pub enum ResponseBody {
         sheet_count: usize,
         selected_sheet: usize,
         owner_account: String,
+        owner_name: String,
+        owner_cards: String,
         reverse_order: bool,
         has_conflicts: bool,
         message: String,
@@ -533,6 +541,8 @@ impl WorkerEngine {
                         let sheet_count = analysis.sheet_summaries.len();
                         let selected_sheet = analysis.selected_sheet;
                         let owner_account = plan.owner_account.clone();
+                        let owner_name = plan.owner_name.clone();
+                        let owner_cards = plan.owner_cards.clone();
                         let reverse_order = plan.reverse_order;
                         let has_conflicts = !analysis.conflicts.is_empty();
                         self.staged_mapping = Some(StagedRawMapping {
@@ -549,6 +559,8 @@ impl WorkerEngine {
                             sheet_count,
                             selected_sheet,
                             owner_account,
+                            owner_name,
+                            owner_cards,
                             reverse_order,
                             has_conflicts,
                             message,
@@ -604,6 +616,8 @@ impl WorkerEngine {
                 mapping_seq,
                 sheet_index,
                 owner_account,
+                owner_name,
+                owner_cards,
                 reverse_order,
                 override_spec,
             } => (|| -> Result<ResponseBody, String> {
@@ -621,10 +635,18 @@ impl WorkerEngine {
                     if !owner_account.trim().is_empty() && new_plan.owner_account.is_empty() {
                         new_plan.owner_account = owner_account.trim().to_owned();
                     }
+                    if !owner_name.trim().is_empty() && new_plan.owner_name.is_empty() {
+                        new_plan.owner_name = owner_name.trim().to_owned();
+                    }
+                    if !owner_cards.trim().is_empty() && new_plan.owner_cards.is_empty() {
+                        new_plan.owner_cards = owner_cards.trim().to_owned();
+                    }
                     staged_map.analysis = re_analysis;
                     staged_map.plan = new_plan;
                 } else {
                     staged_map.plan.owner_account = owner_account.trim().to_owned();
+                    staged_map.plan.owner_name = owner_name.trim().to_owned();
+                    staged_map.plan.owner_cards = owner_cards.trim().to_owned();
                     staged_map.plan.reverse_order = reverse_order;
                     staged_map.plan.column_overrides =
                         parse_override_spec(&override_spec, staged_map.analysis.headers.len())?;
@@ -635,6 +657,8 @@ impl WorkerEngine {
                 let sheet_count = staged_map.analysis.sheet_summaries.len();
                 let selected_sheet = staged_map.analysis.selected_sheet;
                 let owner_out = staged_map.plan.owner_account.clone();
+                let name_out = staged_map.plan.owner_name.clone();
+                let cards_out = staged_map.plan.owner_cards.clone();
                 let rev_out = staged_map.plan.reverse_order;
                 let has_conflicts = !eff_conflicts.is_empty();
                 staged_map.mapping_seq = seq;
@@ -646,6 +670,8 @@ impl WorkerEngine {
                     sheet_count,
                     selected_sheet,
                     owner_account: owner_out,
+                    owner_name: name_out,
+                    owner_cards: cards_out,
                     reverse_order: rev_out,
                     has_conflicts,
                     message,
@@ -654,6 +680,8 @@ impl WorkerEngine {
             Command::ConfirmRawMapping {
                 mapping_seq,
                 owner_account,
+                owner_name,
+                owner_cards,
                 reverse_order,
                 override_spec,
             } => (|| -> Result<ResponseBody, String> {
@@ -666,6 +694,8 @@ impl WorkerEngine {
                     return Err("映射会话已过期，请重新点击「预览导入」".into());
                 }
                 staged_map.plan.owner_account = owner_account.trim().to_owned();
+                staged_map.plan.owner_name = owner_name.trim().to_owned();
+                staged_map.plan.owner_cards = owner_cards.trim().to_owned();
                 staged_map.plan.reverse_order = reverse_order;
                 staged_map.plan.column_overrides =
                     parse_override_spec(&override_spec, staged_map.analysis.headers.len())?;
@@ -710,6 +740,8 @@ impl WorkerEngine {
                 mapping_seq,
                 out_path,
                 owner_account,
+                owner_name,
+                owner_cards,
                 reverse_order,
                 override_spec,
             } => (|| -> Result<ResponseBody, String> {
@@ -721,6 +753,8 @@ impl WorkerEngine {
                     return Err("映射会话已过期，请重新点击「预览导入」".into());
                 }
                 staged_map.plan.owner_account = owner_account.trim().to_owned();
+                staged_map.plan.owner_name = owner_name.trim().to_owned();
+                staged_map.plan.owner_cards = owner_cards.trim().to_owned();
                 staged_map.plan.reverse_order = reverse_order;
                 staged_map.plan.column_overrides =
                     parse_override_spec(&override_spec, staged_map.analysis.headers.len())?;
@@ -1605,6 +1639,8 @@ mod tests {
         let ResponseBody::RawMappingAnalyzed {
             mapping_seq,
             owner_account,
+            owner_name,
+            owner_cards,
             reverse_order,
             has_conflicts,
             ..
@@ -1613,6 +1649,7 @@ mod tests {
             panic!("expected RawMappingAnalyzed");
         };
         assert_eq!(owner_account, "0062220210010000999");
+        assert_eq!(owner_name, "合作社测试");
         assert!(reverse_order);
         assert!(!has_conflicts);
 
@@ -1625,6 +1662,8 @@ mod tests {
                 mapping_seq,
                 out_path: export_path.clone(),
                 owner_account: owner_account.clone(),
+                owner_name: owner_name.clone(),
+                owner_cards: owner_cards.clone(),
                 reverse_order,
                 override_spec: String::new(),
             },
@@ -1640,6 +1679,8 @@ mod tests {
             Command::ConfirmRawMapping {
                 mapping_seq,
                 owner_account,
+                owner_name,
+                owner_cards,
                 reverse_order,
                 override_spec: String::new(),
             },

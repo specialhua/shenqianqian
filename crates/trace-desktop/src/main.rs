@@ -42,6 +42,8 @@ export component Desk inherits Window {
  in-out property <string> db-key;
  in-out property <string> source: "fixtures/A.xlsx";
  in-out property <string> map-owner;
+ in-out property <string> map-owner-name;
+ in-out property <string> map-owner-cards;
  in-out property <string> map-overrides;
  in-out property <string> review-reason;
  in-out property <string> task-name: "sample";
@@ -76,16 +78,18 @@ export component Desk inherits Window {
  Button {text:"全部关系"; enabled:!root.busy; clicked=>{root.action("all");}}
  }
 
- // 第 3 行：P2.5 银行原始电子表格引导映射（仅在打开非标准银行表/CSV时启用，严禁静默落库）
- HorizontalLayout {x:24px; y:134px; width:1112px; height:30px; spacing:6px;
+ // 第 3 行：P2.5 银行原始电子表格引导映射与主体身份核对（主账号/户名/关联卡号/列微调，严禁静默落库）
+ HorizontalLayout {x:24px; y:134px; width:1112px; height:30px; spacing:5px;
  Button {text:"切表"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_next_sheet");}}
- Text {text:root.sheet-label; vertical-alignment:center; color:#224861; font-size:12px; width:56px;}
- LineEdit {text <=> root.map-owner; enabled:root.mapping-ready; placeholder-text:"本方账号（自动从Sheet1/抬头提取，可修改）"; horizontal-stretch:1;}
- LineEdit {text <=> root.map-overrides; enabled:root.mapping-ready; placeholder-text:"列微调(可选，如 date=1,amount=4)"; horizontal-stretch:1;}
- Button {text: root.mapping-reverse ? "倒序重排:开" : "倒序重排:关"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_toggle_rev");}}
- Button {text:"刷新映射"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_refresh");}}
+ Text {text:root.sheet-label; vertical-alignment:center; color:#224861; font-size:12px; width:50px;}
+ LineEdit {text <=> root.map-owner; enabled:root.mapping-ready; placeholder-text:"主账号/卡号"; horizontal-stretch:2;}
+ LineEdit {text <=> root.map-owner-name; enabled:root.mapping-ready; placeholder-text:"本方户名"; horizontal-stretch:1;}
+ LineEdit {text <=> root.map-owner-cards; enabled:root.mapping-ready; placeholder-text:"关联卡号(逗号分隔)"; horizontal-stretch:2;}
+ LineEdit {text <=> root.map-overrides; enabled:root.mapping-ready; placeholder-text:"列微调(如 dir=14)"; horizontal-stretch:1;}
+ Button {text: root.mapping-reverse ? "倒序:开" : "倒序:关"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_toggle_rev");}}
+ Button {text:"刷新"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_refresh");}}
  Button {text:"按映射预检"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_confirm");}}
- Button {text:"另存标准表"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_export");}}
+ Button {text:"存标准表"; enabled:!root.busy && root.mapping-ready; clicked=>{root.action("map_export");}}
  }
 
  // 第 4 行：P2 多候选并列复核（任选候选、填复核理由、确认同一笔 / 标为不同笔 / 撤销）
@@ -405,6 +409,8 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
             sheet_count,
             selected_sheet,
             owner_account,
+            owner_name,
+            owner_cards,
             reverse_order,
             has_conflicts,
             message,
@@ -419,11 +425,13 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
             w.set_mapping_reverse(reverse_order);
             w.set_sheet_label(format!("表 {}/{sheet_count}", selected_sheet + 1).into());
             w.set_map_owner(owner_account.into());
+            w.set_map_owner_name(owner_name.into());
+            w.set_map_owner_cards(owner_cards.into());
             render_snapshot(w, ui, &snapshot, &snapshot.events);
             let conflict_hint = if has_conflicts {
-                "存在列冲突，请在列微调框显式指定后点「刷新映射」"
+                "存在列冲突，请在列微调框显式指定后点「刷新」"
             } else {
-                "核对无误后点「按映射预检」进入质量检查"
+                "请核对主账号/户名/关联卡号后点「按映射预检」"
             };
             w.set_detail_title(format!("P2.5 银行原始流水引导映射 · {conflict_hint}").into());
             w.set_detail(message.into());
@@ -574,6 +582,8 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
                 ui.mapping_reverse
             };
             let owner_account = w.get_map_owner().to_string();
+            let owner_name = w.get_map_owner_name().to_string();
+            let owner_cards = w.get_map_owner_cards().to_string();
             let override_spec = w.get_map_overrides().to_string();
             send_cmd(
                 w,
@@ -583,6 +593,8 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
                     mapping_seq,
                     sheet_index: next_sheet,
                     owner_account,
+                    owner_name,
+                    owner_cards,
                     reverse_order: rev,
                     override_spec,
                 },
@@ -601,6 +613,8 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
                 Command::ConfirmRawMapping {
                     mapping_seq,
                     owner_account: w.get_map_owner().to_string(),
+                    owner_name: w.get_map_owner_name().to_string(),
+                    owner_cards: w.get_map_owner_cards().to_string(),
                     reverse_order: ui.mapping_reverse,
                     override_spec: w.get_map_overrides().to_string(),
                 },
@@ -630,6 +644,8 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
                     mapping_seq,
                     out_path,
                     owner_account: w.get_map_owner().to_string(),
+                    owner_name: w.get_map_owner_name().to_string(),
+                    owner_cards: w.get_map_owner_cards().to_string(),
                     reverse_order: ui.mapping_reverse,
                     override_spec: w.get_map_overrides().to_string(),
                 },

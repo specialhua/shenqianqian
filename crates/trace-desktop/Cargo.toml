@@ -3,10 +3,15 @@ name="trace-desktop"
 version.workspace=true
 edition.workspace=true
 rust-version.workspace=true
+default-run="shenqianqian"
 
 [[bin]]
 name="shenqianqian"
 path="src/main.rs"
+
+[[bin]]
+name="workbench-proto"
+path="src/bin/workbench_proto.rs"
 
 [features]
 vendored-openssl=["trace-store/vendored-openssl"]

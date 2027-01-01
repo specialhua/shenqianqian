@@ -4,6 +4,7 @@
 
 use slint::{BackendSelector, PlatformError};
 
+#[allow(dead_code)]
 pub fn renderer_mode() -> &'static str {
     "纯软件渲染 (winit-software，无显卡驱动依赖)"
 }

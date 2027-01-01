@@ -2,7 +2,7 @@
 
 **只使用虚构数据。** 本包可编译，未通过实际审计业务、UOS 实机或安全验收。先读 ARCHITECTURE-v1.2.md 的实现矩阵，再参照 AGENTS.md 按阶段开发。docs/preview.png 是 Slint 软件渲染结果。
 
-[P4 补充计划｜分析工作台与穿透审计记录](docs/P4-workbench.md) 为 P5 前的待实施设计，从 P4.5 交互原型开始。
+[P4 补充计划｜分析工作台与穿透审计记录](docs/P4-workbench.md) 已完成第一阶段 **P4.5 独立交互原型**（`workbench-proto`，合成模拟数据，保留正式程序 `shenqianqian` 不替换、数据库仍为 v3）；P4.6～P4.8 待原型试用确认后按阶段实施。
 
 ## 在 Mac 或 Linux 上打开
 
@@ -11,7 +11,11 @@
 ```sh
 cargo fetch --locked
 cargo build --locked --offline --workspace
-cargo run --locked --offline -p trace-desktop
+cargo run --locked --offline -p trace-desktop           # 默认启动正式主程序 shenqianqian（default-run）
+# P4.5 资金分析工作台独立交互原型（合成模拟数据，不替换正式主窗口、不迁库）：
+cargo build --release --locked --offline -p trace-desktop --bin workbench-proto
+./target/release/workbench-proto                       # 启动交互原型窗口
+./target/release/workbench-proto --screenshots docs/p45-screenshots  # 离屏生成 6 张 PNG 验收截图
 ```
 
 ## UOS ARM64 离线兼容包（P0 / M0）
@@ -104,7 +108,7 @@ sh check.sh
 - crates/trace-core：金额、镜像、边、路径、布局、区间。
 - crates/trace-importer：独立电子流水读取与引导映射（XLSX / XLS / CSV、多 Sheet 发现、双声明式规则库 `rules/ledger-rules.toml` + `rules/account-rules.toml` 支持内置与 `SHENQIANQIAN_RULES_DIR` 外置热加载、脱敏银行表头回归库 `tests/bank_profiles/` 与标准合同 v1 导出）。
 - crates/trace-store：标准合同校验、SQLCipher、命令行、回归和样例生成器。
-- crates/trace-desktop：Slint 界面、后台单写线程和 CPU 连线层。
+- crates/trace-desktop：Slint 界面、后台单写线程、CPU 连线层及 P4.5 独立工作台原型（`src/workbench/`、`src/bin/workbench_proto.rs`）。
 - fixtures：标准空表及合成用例；`fixtures/raw/` 下含合成多 Sheet 银行表与 GB18030 CSV 测试样例；`legacy` 下两份保留原 ZIP 的输入。
 - fonts：由 Google Fonts 的 [Noto Sans SC](https://github.com/google/fonts/tree/main/ofl/notosanssc) 可变字体实例化为字重 450 的静态字形，改名 Trace Sample SC，源版权和 SIL OFL 1.1 见 fonts/OFL.txt。
 - docs：测试记录、界面图、原型对照。未分发循迹源码或资产。正式发布前按锁定版本审查 Slint、加密库及全部第三方组件许可和目标机运行环境。

@@ -20,9 +20,8 @@ use std::{
     rc::Rc,
 };
 use trace_core::{
-    cents, format_edge_detail, project_three_tier_with_identity,
-    resolve_counterparty_clues_from_events, yuan, CardFilter, CounterpartyClueStatus, Event,
-    GraphFilter, GraphProjection, ReviewKind, Row,
+    cents, project_three_tier_with_identity, resolve_counterparty_clues_from_events, yuan,
+    CardFilter, CounterpartyClueStatus, Event, GraphFilter, GraphProjection, ReviewKind, Row,
 };
 use trace_store::{LocalBatchCatalogEntry, Res, TaskCanvasState, DEFAULT_PROJECT_ID};
 use worker::{
@@ -84,8 +83,9 @@ struct UiState {
     mapping_selected_sheet: usize,
     mapping_reverse: bool,
     // 真实项目快照与任务上下文
-    last_snapshot: Option<Snapshot>,
-    active_task_events: Option<Vec<Event>>,
+    last_snapshot: Option<Rc<Snapshot>>,
+    event_index: BTreeMap<String, usize>,
+    active_task_events: Option<Rc<Vec<Event>>>,
     active_task_name: String,
     selected_candidate: usize,
     last_batch_hash: Option<String>,
@@ -106,10 +106,11 @@ struct UiState {
     layout_state: CanvasLayoutState,
     viewport: Viewport,
     scene_config: SceneConfig,
-    projection: Option<GraphProjection>,
+    projection: Option<Rc<GraphProjection>>,
     scene: GraphScene,
-    node_detail_cache: BTreeMap<String, String>,
-    edge_detail_cache: BTreeMap<(String, String), String>,
+    static_lines: RefCell<Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>>>,
+    zoom_pending: bool,
+    node_detail_cache: BTreeMap<String, (String, usize)>,
     selected: Option<HitTarget>,
     drag: DragMode,
     // P4.5 正式工作台分栏、全屏、表格与抽屉状态
@@ -160,6 +161,7 @@ impl UiState {
             mapping_selected_sheet: 0,
             mapping_reverse: false,
             last_snapshot: None,
+            event_index: BTreeMap::new(),
             active_task_events: None,
             active_task_name: String::new(),
             selected_candidate: 0,
@@ -182,8 +184,9 @@ impl UiState {
             scene_config: SceneConfig::default(),
             projection: None,
             scene: GraphScene::default(),
+            static_lines: RefCell::default(),
+            zoom_pending: false,
             node_detail_cache: BTreeMap::new(),
-            edge_detail_cache: BTreeMap::new(),
             selected: None,
             drag: DragMode::None,
             analysis_mode: 0,
@@ -285,26 +288,73 @@ impl UiState {
         self.has_initial_fit = true;
     }
 
-    fn get_or_format_node_detail(&mut self, id: &str) -> Option<String> {
-        if let Some(cached) = self.node_detail_cache.get(id) {
-            return Some(cached.clone());
+    fn node_page(&mut self, id: &str, page: usize) -> Option<(String, usize)> {
+        if page == 0 {
+            if let Some(cached) = self.node_detail_cache.get(id) {
+                return Some(cached.clone());
+            }
         }
-        let proj = self.projection.as_ref()?;
-        let text = self.scene.format_node_detail(id, proj)?;
-        self.node_detail_cache.insert(id.to_owned(), text.clone());
-        Some(text)
+        let first = page * EVIDENCE_PAGE_SIZE;
+        let (text, total) = trace_core::graph::format_node_page(
+            id,
+            self.projection.as_ref()?,
+            self.scene.node_by_id(id)?.pinned,
+            Some(&self.scene.rendered_edge_keys()),
+            first..first + EVIDENCE_PAGE_SIZE,
+        );
+        let detail = (text, total.div_ceil(EVIDENCE_PAGE_SIZE));
+        if page == 0 {
+            self.node_detail_cache.insert(id.to_owned(), detail.clone());
+        }
+        Some(detail)
     }
+}
 
-    fn get_or_format_edge_detail(&mut self, src: &str, dst: &str) -> Option<String> {
-        let key = (src.to_owned(), dst.to_owned());
-        if let Some(cached) = self.edge_detail_cache.get(&key) {
-            return Some(cached.clone());
-        }
-        let proj = self.projection.as_ref()?;
-        let text = self.scene.format_edge_detail(src, dst, proj)?;
-        self.edge_detail_cache.insert(key, text.clone());
-        Some(text)
+fn show_node_page(w: &Desk, ui: &mut UiState, id: &str, page: usize, title: &str, force: bool) {
+    if ui.detail_pinned && !force {
+        return;
     }
+    if let Some((text, pages)) = ui.node_page(id, page) {
+        set_detail_panel(w, ui, title, &text, true);
+        w.set_evidence_from(id.into());
+        w.set_evidence_to("".into());
+        w.set_evidence_pages(pages as i32);
+        w.set_evidence_page(page as i32);
+    }
+}
+
+const EVIDENCE_PAGE_SIZE: usize = 10;
+fn show_edge_page(w: &Desk, ui: &UiState, src: &str, dst: &str, page: usize, turning: bool) {
+    if ui.detail_pinned && !turning {
+        return;
+    }
+    let Some(p) = ui.projection.as_ref() else {
+        return;
+    };
+    let Some(edge) = p.visible_edges.get(&(src.to_owned(), dst.to_owned())) else {
+        return;
+    };
+    let pages = edge.count().div_ceil(EVIDENCE_PAGE_SIZE);
+    if page >= pages {
+        return;
+    }
+    let first = page * EVIDENCE_PAGE_SIZE;
+    let from = p.label(src);
+    let to = p.label(dst);
+    let text = trace_core::graph::format_edge_page(
+        edge,
+        &p.filtered_match_reasons,
+        first..first + EVIDENCE_PAGE_SIZE,
+        from,
+        to,
+    );
+    w.set_detail_identity_badge("".into());
+    w.set_detail_ledger_badge("".into());
+    set_detail_panel(w, ui, &format!("有向边查证 · {from} → {to}"), &text, true);
+    w.set_evidence_from(src.into());
+    w.set_evidence_to(dst.into());
+    w.set_evidence_pages(pages as i32);
+    w.set_evidence_page(page as i32);
 }
 
 fn sync_workbench_chrome(w: &Desk, ui: &UiState) {
@@ -354,11 +404,14 @@ fn build_marks(scene: &GraphScene, vp: &Viewport, selected: Option<&HitTarget>) 
 
     for n in &scene.nodes {
         let r = n.screen_rect(vp);
+        if outside_view(&r, vp) {
+            continue;
+        }
         let is_selected = matches!(selected, Some(HitTarget::Node { id }) if *id == n.id);
         let label = if n.pinned {
-            format!("[固] {}", n.id)
+            format!("[固] {}", n.label)
         } else {
-            n.id.clone()
+            n.label.clone()
         };
         marks.push(Mark {
             px: r.x.round() as i32,
@@ -376,6 +429,9 @@ fn build_marks(scene: &GraphScene, vp: &Viewport, selected: Option<&HitTarget>) 
 
     for e in &scene.edges {
         let r = e.screen_label_rect(vp);
+        if outside_view(&r, vp) {
+            continue;
+        }
         let is_selected = match selected {
             Some(HitTarget::EdgeLabel { src, dst }) | Some(HitTarget::EdgeLine { src, dst }) => {
                 *src == e.src && *dst == e.dst
@@ -453,11 +509,52 @@ fn format_tier_stats(proj: &GraphProjection, scene: &GraphScene, hidden_count: u
 }
 
 /// 仅重绘视口图像与控件屏幕坐标（拖动/平移/缩放/撤销/选中高亮时绝不重建投影）。
+fn outside_view(r: &scene::Rect, vp: &Viewport) -> bool {
+    r.x + r.w < 0. || r.y + r.h < 0. || r.x > vp.width as f32 || r.y > vp.height as f32
+}
+
 fn paint_viewport(w: &Desk, ui: &UiState) {
-    let img = ui.scene.rasterize(&ui.viewport, ui.selected.as_ref());
-    let marks = build_marks(&ui.scene, &ui.viewport, ui.selected.as_ref());
+    // 新投影、平移、缩放、改尺寸和最终路由均重建底图，纯选择不使其失效。
+    *ui.static_lines.borrow_mut() = None;
+    paint_overlay(w, ui, None);
+}
+
+fn paint_overlay(w: &Desk, ui: &UiState, dragging: Option<&str>) {
+    use slint::Model;
+    let mut cache = ui.static_lines.borrow_mut();
+    let mut img = cache
+        .get_or_insert_with(|| ui.scene.static_layer(&ui.viewport, dragging))
+        .clone();
+    if let Some(id) = dragging {
+        ui.scene.draw_edges(
+            &ui.viewport,
+            &mut img,
+            |e| e.src == id || e.dst == id,
+            false,
+        );
+    } else if let Some(HitTarget::EdgeLabel { src, dst } | HitTarget::EdgeLine { src, dst }) =
+        &ui.selected
+    {
+        ui.scene.draw_edges(
+            &ui.viewport,
+            &mut img,
+            |e| e.src == *src && e.dst == *dst,
+            true,
+        );
+    }
     w.set_links(Image::from_rgb8(img));
-    w.set_marks(ModelRc::from(marks.as_slice()));
+    drop(cache);
+    let marks = build_marks(&ui.scene, &ui.viewport, ui.selected.as_ref());
+    let model = w.get_marks();
+    if model.row_count() != marks.len() {
+        w.set_marks(ModelRc::new(slint::VecModel::from(marks)));
+    } else {
+        for (idx, m) in marks.into_iter().enumerate() {
+            if model.row_data(idx).as_ref() != Some(&m) {
+                model.set_row_data(idx, m);
+            }
+        }
+    }
     w.set_zoom_label(format!("{}%", (ui.viewport.zoom * 100.0).round() as i32).into());
     let sel_node_id = match &ui.selected {
         Some(HitTarget::Node { id }) => Some(id.as_str()),
@@ -481,7 +578,7 @@ fn paint_viewport(w: &Desk, ui: &UiState) {
     w.set_fold_by_principal(ui.filter.fold_by_principal);
 }
 
-fn event_to_ledger_row(ev: &Event, selected_eid: Option<&str>) -> LedgerRowItem {
+fn event_to_ledger_row(ev: &Event) -> LedgerRowItem {
     let eid = ev.stable_event_id();
     let status_text = if ev.pending {
         "待核复核".to_owned()
@@ -504,7 +601,6 @@ fn event_to_ledger_row(ev: &Event, selected_eid: Option<&str>) -> LedgerRowItem 
         ev.row.evidence.clone()
     };
     LedgerRowItem {
-        selected: selected_eid == Some(eid.as_str()),
         event_id: eid.into(),
         row_id: ev.row.id.as_str().into(),
         time_text: ev.row.stamp.as_str().into(),
@@ -519,63 +615,86 @@ fn event_to_ledger_row(ev: &Event, selected_eid: Option<&str>) -> LedgerRowItem 
 }
 
 /// 按当前表格页签从真实 `Snapshot` 与 `GraphProjection` 刷新表格数据（按稳定事件 ID 同步选中）。
+fn index_events(s: &Snapshot) -> BTreeMap<String, usize> {
+    s.events
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.stable_event_id(), i))
+        .collect()
+}
+
+// 每次切换数据源时替换只读模型。滚动只格式化当前可见行，选中态由窗口单独维护。
+enum LedgerModel {
+    Project(Rc<Snapshot>),
+    Filtered(Rc<GraphProjection>),
+    Task(Rc<Vec<Event>>),
+    Candidates(Rc<Snapshot>, BTreeMap<String, usize>),
+}
+impl slint::Model for LedgerModel {
+    type Data = LedgerRowItem;
+    fn row_count(&self) -> usize {
+        match self {
+            Self::Project(s) => s.events.len(),
+            Self::Filtered(p) => p.filtered_events.len(),
+            Self::Task(t) => t.len(),
+            Self::Candidates(s, _) => s.candidates.len(),
+        }
+    }
+    fn row_data(&self, idx: usize) -> Option<Self::Data> {
+        let ev = match self {
+            Self::Project(s) => s.events.get(idx)?,
+            Self::Filtered(p) => p.filtered_events.get(idx)?,
+            Self::Task(t) => t.get(idx)?,
+            Self::Candidates(s, by_id) => {
+                let c = s.candidates.get(idx)?;
+                let a = s.rows.get(*by_id.get(&c.a)?)?;
+                let b = s.rows.get(*by_id.get(&c.b)?)?;
+                let cid = format!("cand:{idx}");
+                return Some(LedgerRowItem {
+                    event_id: cid.into(),
+                    row_id: a.id.as_str().into(),
+                    time_text: a.stamp.as_str().into(),
+                    src_text: a.src.as_str().into(),
+                    dst_text: a.dst.as_str().into(),
+                    amount_text: yuan(a.amount.into()).into(),
+                    status_text: format!("待核·{}", c.kind.label()).into(),
+                    pending: true,
+                    owner_text: format!("{}/{}", a.owner, b.owner).into(),
+                    summary_text: format!("{} ↔ {}", a.evidence, b.evidence).into(),
+                });
+            }
+        };
+        Some(event_to_ledger_row(ev))
+    }
+    fn model_tracker(&self) -> &dyn slint::ModelTracker {
+        &()
+    }
+}
+
 fn rebuild_table_rows(w: &Desk, ui: &UiState) {
-    let Some(snap) = ui.last_snapshot.as_ref() else {
-        w.set_table_rows(ModelRc::default());
-        return;
-    };
-    let sel = ui.selected_table_event_id.as_deref();
-    let rows: Vec<LedgerRowItem> = match ui.table_tab {
-        1 => {
-            if let Some(proj) = ui.projection.as_ref() {
-                proj.filtered_events
+    let model = ui
+        .last_snapshot
+        .as_ref()
+        .and_then(|snap| match ui.table_tab {
+            1 => ui.projection.clone().map(LedgerModel::Filtered),
+            2 => ui.active_task_events.clone().map(LedgerModel::Task),
+            3 => Some(LedgerModel::Candidates(
+                snap.clone(),
+                snap.rows
                     .iter()
-                    .map(|e| event_to_ledger_row(e, sel))
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        }
-        2 => {
-            if let Some(tevs) = ui.active_task_events.as_ref() {
-                tevs.iter().map(|e| event_to_ledger_row(e, sel)).collect()
-            } else {
-                Vec::new()
-            }
-        }
-        3 => {
-            let by_id: BTreeMap<&str, &Row> =
-                snap.rows.iter().map(|r| (r.id.as_str(), r)).collect();
-            snap.candidates
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, c)| {
-                    let a = by_id.get(c.a.as_str())?;
-                    let b = by_id.get(c.b.as_str())?;
-                    let cid = format!("cand:{idx}");
-                    Some(LedgerRowItem {
-                        selected: sel == Some(cid.as_str()),
-                        event_id: cid.into(),
-                        row_id: a.id.as_str().into(),
-                        time_text: a.stamp.as_str().into(),
-                        src_text: a.src.as_str().into(),
-                        dst_text: a.dst.as_str().into(),
-                        amount_text: yuan(a.amount.into()).into(),
-                        status_text: format!("待核·{}", c.kind.label()).into(),
-                        pending: true,
-                        owner_text: format!("{}/{}", a.owner, b.owner).into(),
-                        summary_text: format!("{} ↔ {}", a.evidence, b.evidence).into(),
-                    })
-                })
-                .collect()
-        }
-        _ => snap
-            .events
-            .iter()
-            .map(|e| event_to_ledger_row(e, sel))
-            .collect(),
-    };
-    w.set_table_rows(ModelRc::from(rows.as_slice()));
+                    .enumerate()
+                    .map(|(i, r)| (r.id.clone(), i))
+                    .collect(),
+            )),
+            _ => Some(LedgerModel::Project(snap.clone())),
+        });
+    w.set_selected_event(
+        ui.selected_table_event_id
+            .as_deref()
+            .unwrap_or_default()
+            .into(),
+    );
+    w.set_table_rows(model.map(ModelRc::new).unwrap_or_default());
 }
 
 fn identity_action_label(action: &str) -> &'static str {
@@ -1184,7 +1303,7 @@ fn rebuild_graph_view(w: &Desk, ui: &mut UiState, refit_viewport: bool) {
         };
         let proj = project_three_tier_with_identity(
             &snap.events,
-            ui.active_task_events.as_deref(),
+            ui.active_task_events.as_deref().map(Vec::as_slice),
             &ui.filter,
             &ui.hidden_nodes,
             &snap.identity_ctx,
@@ -1224,10 +1343,12 @@ fn rebuild_graph_view(w: &Desk, ui: &mut UiState, refit_viewport: bool) {
         .into(),
     );
     w.set_tier_stats(format_tier_stats(&proj, &scene, ui.hidden_nodes.len()).into());
-    ui.projection = Some(proj);
+    ui.projection = Some(Rc::new(proj));
+    w.set_evidence_pages(0);
     ui.scene = scene;
+    ui.zoom_pending = false;
+    ui.drag = DragMode::None;
     ui.node_detail_cache.clear();
-    ui.edge_detail_cache.clear();
     paint_viewport(w, ui);
     rebuild_table_rows(w, ui);
     sync_suggestion_bar(w, ui);
@@ -1306,7 +1427,6 @@ fn clear_project_ui_state(w: &Desk, ui: &mut UiState, had_prev_snapshot: bool, i
     w.set_detail_identity_badge("".into());
     w.set_detail_ledger_badge("".into());
     ui.node_detail_cache.clear();
-    ui.edge_detail_cache.clear();
     ui.active_task_name.clear();
     ui.active_task_events = None;
     ui.user_adjusted_viewport = false;
@@ -1316,8 +1436,8 @@ fn clear_project_ui_state(w: &Desk, ui: &mut UiState, had_prev_snapshot: bool, i
 fn render_snapshot(
     w: &Desk,
     ui: &mut UiState,
-    snap: &Snapshot,
-    task_events: Option<Vec<Event>>,
+    snap: Snapshot,
+    task_events: Option<Rc<Vec<Event>>>,
     refit_viewport: bool,
 ) {
     w.set_is_persistent_db(matches!(snap.mode, DbMode::Persistent(_)));
@@ -1371,7 +1491,8 @@ fn render_snapshot(
         let cur = w.get_anchor_id().to_string();
         w.set_anchor_summary(format_row_anchor_summary(&snap.rows, &cur).into());
     }
-    ui.last_snapshot = Some(snap.clone());
+    ui.event_index = index_events(&snap);
+    ui.last_snapshot = Some(Rc::new(snap));
     ui.active_task_events = task_events;
     sync_management_lists(w, ui);
     rebuild_graph_view(w, ui, refit_viewport);
@@ -1384,6 +1505,7 @@ fn set_detail_panel(w: &Desk, ui: &UiState, title: &str, body: &str, force: bool
     if ui.detail_pinned && !force {
         return;
     }
+    w.set_evidence_pages(0);
     w.set_detail_title(title.into());
     w.set_detail(body.into());
 }
@@ -1470,7 +1592,7 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
             let has_task = task_events.is_some();
             let should_refit = !has_restored
                 && (is_switch || cleared_for_task_switch || ui.layout_state.pinned_count() == 0);
-            render_snapshot(w, ui, &snapshot, task_events, should_refit);
+            render_snapshot(w, ui, snapshot, task_events.map(Rc::new), should_refit);
             if let Some(diff) = run_diff {
                 message = format!("{}\n{message}", diff.format_report());
             }
@@ -1529,7 +1651,8 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
                 .into(),
             );
             w.set_task_needs_refresh(snapshot.tasks.iter().any(|t| t.needs_refresh));
-            ui.last_snapshot = Some(snapshot);
+            ui.event_index = index_events(&snapshot);
+            ui.last_snapshot = Some(Rc::new(snapshot));
             sync_candidate_controls(w, ui);
             ui.push_receipt("画布保存", "画布视图已持久化", &message, 0);
             rebuild_history_entries(w, ui);
@@ -1554,7 +1677,7 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
                 same_id_principal.as_ref().map(|(id, _)| id.clone());
             w.set_preview_ready(true);
             w.set_import_merge_ready(same_id_principal.is_some());
-            render_snapshot(w, ui, &snapshot, ui.active_task_events.clone(), false);
+            render_snapshot(w, ui, snapshot, ui.active_task_events.clone(), false);
             let dup_tag = if duplicate_in_db {
                 "重复批次（确认无新增）"
             } else {
@@ -1607,7 +1730,7 @@ fn apply_response(w: &Desk, ui: &mut UiState, resp: Response) {
             w.set_map_owner(owner_account.into());
             w.set_map_owner_name(owner_name.into());
             w.set_map_owner_cards(owner_cards.into());
-            render_snapshot(w, ui, &snapshot, ui.active_task_events.clone(), false);
+            render_snapshot(w, ui, snapshot, ui.active_task_events.clone(), false);
             let conflict_hint = if has_conflicts {
                 "存在列冲突，请在列微调框显式指定后点「刷新」"
             } else {
@@ -1742,7 +1865,7 @@ fn handle_col_resize(w: &Desk, ui: &mut UiState, col_idx: i32, delta_px: f32) {
 
 fn handle_select_table_row(w: &Desk, ui: &mut UiState, event_id: &str) {
     ui.selected_table_event_id = Some(event_id.to_owned());
-    rebuild_table_rows(w, ui);
+    w.set_selected_event(event_id.into());
 
     let Some(snap) = ui.last_snapshot.clone() else {
         return;
@@ -1762,30 +1885,28 @@ fn handle_select_table_row(w: &Desk, ui: &mut UiState, event_id: &str) {
         }
         return;
     }
-    let Some(ev) = snap
-        .events
-        .iter()
-        .find(|e| e.stable_event_id() == event_id)
-        .cloned()
+    let Some(ev) = ui
+        .event_index
+        .get(event_id)
+        .and_then(|i| snap.events.get(*i))
     else {
         return;
     };
-    // 自动高亮对应画布有向边（若可见）并填充锚点输入以便一键新建穿透任务
-    if ev.row.src != ev.row.dst
-        && ui
-            .scene
-            .edges
-            .iter()
-            .any(|e| e.src == ev.row.src && e.dst == ev.row.dst)
-    {
-        ui.selected = Some(HitTarget::EdgeLine {
-            src: ev.row.src.clone(),
-            dst: ev.row.dst.clone(),
+    let edge_key = ui
+        .projection
+        .as_ref()
+        .and_then(|p| p.event_edges.get(event_id));
+    ui.selected = edge_key
+        .filter(|(src, dst)| ui.scene.edge_by_key(src, dst).is_some())
+        .map(|(src, dst)| HitTarget::EdgeLine {
+            src: src.clone(),
+            dst: dst.clone(),
         });
-        paint_viewport(w, ui);
-    }
+    paint_overlay(w, ui, None);
     w.set_anchor_id(ev.row.id.as_str().into());
-    w.set_anchor_summary(format_row_anchor_summary(&snap.rows, &ev.row.id).into());
+    w.set_anchor_summary(
+        format_row_anchor_summary(std::slice::from_ref(&ev.row), &ev.row.id).into(),
+    );
     let mut detail = format!(
         "交易时间：{}\n付款方：{}  →  收款方：{}\n发生额：{} 元（{}）\n状态：{}\n观察行数：{}\n\n原始证据行：\n",
         ev.row.stamp,
@@ -1814,14 +1935,16 @@ fn handle_select_table_row(w: &Desk, ui: &mut UiState, event_id: &str) {
             }
         ));
     }
-    if let Some(proj) = ui.projection.as_ref() {
-        if let Some(edge) = proj
-            .visible_edges
-            .get(&(ev.row.src.clone(), ev.row.dst.clone()))
-        {
-            detail.push_str("\n同向汇总边上下文：\n");
-            detail.push_str(&format_edge_detail(edge, &proj.filtered_match_reasons));
-        }
+    if let Some(edge) = ui
+        .projection
+        .as_ref()
+        .and_then(|p| p.visible_edges.get(edge_key?))
+    {
+        detail.push_str(&format!(
+            "\n同向汇总：{} 笔，{} 元。点击画布连线可逐页核对。",
+            edge.count(),
+            yuan(edge.amount())
+        ));
     }
     set_detail_panel(
         w,
@@ -1840,6 +1963,7 @@ fn handle_select_table_row(w: &Desk, ui: &mut UiState, event_id: &str) {
 fn handle_canvas_pointer(w: &Desk, ui: &mut UiState, kind: &str, sx: f32, sy: f32) {
     match kind {
         "down" => {
+            settle_zoom(w, ui);
             ui.delete_armed_hash = None;
             w.set_delete_armed(false);
             match ui.scene.hit_test(&ui.viewport, sx, sy) {
@@ -1860,13 +1984,13 @@ fn handle_canvas_pointer(w: &Desk, ui: &mut UiState, kind: &str, sx: f32, sy: f3
                         grab_offset_wy,
                         moved: false,
                     };
-                    paint_viewport(w, ui);
+                    paint_overlay(w, ui, None);
                 }
                 Some(target @ HitTarget::EdgeLabel { .. })
                 | Some(target @ HitTarget::EdgeLine { .. }) => {
                     ui.selected = Some(target.clone());
                     ui.drag = DragMode::ClickEdge { target };
-                    paint_viewport(w, ui);
+                    paint_overlay(w, ui, None);
                 }
                 None => {
                     ui.drag = DragMode::Pan {
@@ -1896,11 +2020,12 @@ fn handle_canvas_pointer(w: &Desk, ui: &mut UiState, kind: &str, sx: f32, sy: f3
                     let off_y = *grab_offset_wy;
                     if just_started {
                         ui.layout_state.push_undo(&ui.scene);
+                        *ui.static_lines.borrow_mut() = None;
                     }
                     let (cur_wx, cur_wy) = ui.viewport.screen_to_world(sx, sy);
                     let desired_wx = cur_wx + off_x;
                     let desired_wy = cur_wy + off_y;
-                    ui.scene.move_node(
+                    ui.scene.preview_move(
                         &node_id,
                         desired_wx,
                         desired_wy,
@@ -1908,7 +2033,7 @@ fn handle_canvas_pointer(w: &Desk, ui: &mut UiState, kind: &str, sx: f32, sy: f3
                         &ui.viewport,
                     );
                     ui.node_detail_cache.remove(&node_id);
-                    paint_viewport(w, ui);
+                    paint_overlay(w, ui, Some(&node_id));
                 }
             }
             DragMode::Pan { last_sx, last_sy } => {
@@ -1928,7 +2053,11 @@ fn handle_canvas_pointer(w: &Desk, ui: &mut UiState, kind: &str, sx: f32, sy: f3
             let drag = std::mem::replace(&mut ui.drag, DragMode::None);
             match drag {
                 DragMode::Node { id, moved, .. } => {
-                    if let Some(detail) = ui.get_or_format_node_detail(&id) {
+                    if moved {
+                        ui.scene.reroute_geometry(&ui.viewport);
+                        paint_viewport(w, ui);
+                    }
+                    if ui.scene.node_by_id(&id).is_some() {
                         let own = ui.scene.node_by_id(&id).is_some_and(|n| n.has_own_ledger);
                         if !ui.detail_pinned {
                             w.set_detail_ledger_badge(
@@ -1941,8 +2070,10 @@ fn handle_canvas_pointer(w: &Desk, ui: &mut UiState, kind: &str, sx: f32, sy: f3
                             );
                             w.set_detail_ledger_missing(!own);
                             let verified_label = ui.last_snapshot.as_ref().and_then(|s| {
-                                if let Some(stripped) = id.strip_suffix("[主体]") {
-                                    Some(format!("已核实主体：{stripped}"))
+                                if id.starts_with("@principal:") {
+                                    ui.projection
+                                        .as_ref()
+                                        .map(|p| format!("已核实主体：{}", p.label(&id)))
                                 } else {
                                     s.accounts
                                         .iter()
@@ -1971,35 +2102,19 @@ fn handle_canvas_pointer(w: &Desk, ui: &mut UiState, kind: &str, sx: f32, sy: f3
                         } else {
                             ""
                         };
-                        set_detail_panel(
-                            w,
-                            ui,
-                            &format!("节点收支查证 · {id}{suffix}"),
-                            &detail,
-                            false,
+                        let title = format!(
+                            "节点收支查证 · {}{suffix}",
+                            ui.scene.node_by_id(&id).map_or("账户", |n| &n.label)
                         );
+                        show_node_page(w, ui, &id, 0, &title, false);
                     }
-                    paint_viewport(w, ui);
                 }
                 DragMode::ClickEdge { target } => {
                     if let HitTarget::EdgeLabel { src, dst } | HitTarget::EdgeLine { src, dst } =
                         &target
                     {
-                        if let Some(detail) = ui.get_or_format_edge_detail(src, dst) {
-                            if !ui.detail_pinned {
-                                w.set_detail_identity_badge("".into());
-                                w.set_detail_ledger_badge("".into());
-                            }
-                            set_detail_panel(
-                                w,
-                                ui,
-                                &format!("有向边查证 · {src} → {dst} · 按笔展开双方原始证据"),
-                                &detail,
-                                false,
-                            );
-                        }
+                        show_edge_page(w, ui, src, dst, 0, false);
                     }
-                    paint_viewport(w, ui);
                 }
                 _ => {}
             }
@@ -2008,14 +2123,21 @@ fn handle_canvas_pointer(w: &Desk, ui: &mut UiState, kind: &str, sx: f32, sy: f3
     }
 }
 
+fn settle_zoom(w: &Desk, ui: &mut UiState) {
+    if std::mem::take(&mut ui.zoom_pending) {
+        ui.scene.refresh_for_viewport(&ui.viewport);
+        paint_viewport(w, ui);
+    }
+}
+
 fn handle_canvas_scroll(w: &Desk, ui: &mut UiState, delta_y: f32, sx: f32, sy: f32) {
-    if delta_y.abs() < 0.01 {
+    if delta_y.abs() < 0.01 || !matches!(ui.drag, DragMode::None) {
         return;
     }
     let factor = if delta_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
     ui.viewport.zoom_at(factor, sx, sy);
     ui.user_adjusted_viewport = true;
-    ui.scene.refresh_for_viewport(&ui.viewport);
+    ui.zoom_pending = true;
     paint_viewport(w, ui);
 }
 
@@ -2282,6 +2404,31 @@ fn handle_item_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, kind: &
 fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &str) {
     // ==================== P4.5 工作台布局、导航、全屏与表格交互 ====================
     match action {
+        "evidence_prev" | "evidence_next" => {
+            let page = w.get_evidence_page() + if action == "evidence_next" { 1 } else { -1 };
+            if page >= 0 && page < w.get_evidence_pages() {
+                if w.get_evidence_to().is_empty() {
+                    show_node_page(
+                        w,
+                        ui,
+                        &w.get_evidence_from(),
+                        page as usize,
+                        &w.get_detail_title(),
+                        true,
+                    );
+                    return;
+                }
+                show_edge_page(
+                    w,
+                    ui,
+                    &w.get_evidence_from(),
+                    &w.get_evidence_to(),
+                    page as usize,
+                    true,
+                );
+            }
+            return;
+        }
         "cycle_left_nav" => {
             ui.left_nav_mode = (ui.left_nav_mode + 1) % 3;
             sync_workbench_chrome(w, ui);
@@ -2453,24 +2600,28 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
         }
         "tab_all" => {
             ui.table_tab = 0;
+            w.set_table_scroll_y(0.0);
             w.set_table_tab(0);
             rebuild_table_rows(w, ui);
             return;
         }
         "tab_filtered" => {
             ui.table_tab = 1;
+            w.set_table_scroll_y(0.0);
             w.set_table_tab(1);
             rebuild_table_rows(w, ui);
             return;
         }
         "tab_task" => {
             ui.table_tab = 2;
+            w.set_table_scroll_y(0.0);
             w.set_table_tab(2);
             rebuild_table_rows(w, ui);
             return;
         }
         "tab_candidates" => {
             ui.table_tab = 3;
+            w.set_table_scroll_y(0.0);
             w.set_table_tab(3);
             rebuild_table_rows(w, ui);
             return;
@@ -2661,6 +2812,11 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
     }
     if action == "hide_node" {
         if let Some(HitTarget::Node { id }) = ui.selected.clone() {
+            let id_label = ui
+                .scene
+                .node_by_id(&id)
+                .map(|n| n.label.clone())
+                .unwrap_or_default();
             ui.hidden_nodes.insert(id.clone());
             ui.selected = None;
             rebuild_graph_view(w, ui, false);
@@ -2672,9 +2828,9 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
             set_detail_panel(
                 w,
                 ui,
-                &format!("已在画布隐藏节点 {id}（不影响全项目与任务输入）"),
+                &format!("已在画布隐藏节点 {id_label}（不影响全项目与任务输入）"),
                 &format!(
-                    "已隐藏节点：{id}（仅从画布可见视图移除，绝不修改全项目统计、任务输入或账簿取得状态）。\n{stats}"
+                    "已隐藏节点：{id_label}（仅从画布可见视图移除，绝不修改全项目统计、任务输入或账簿取得状态）。\n{stats}"
                 ),
                 true,
             );
@@ -2724,15 +2880,11 @@ fn dispatch_action(w: &Desk, ui: &mut UiState, worker: &WorkerHandle, action: &s
         if let Some(HitTarget::Node { id }) = ui.selected.clone() {
             if ui.scene.unpin_single_node(&id, &mut ui.layout_state) {
                 ui.node_detail_cache.remove(&id);
-                if let Some(detail) = ui.get_or_format_node_detail(&id) {
-                    set_detail_panel(
-                        w,
-                        ui,
-                        &format!("已单点解除固定：{id}（其他固定点保持不变，可撤销）"),
-                        &detail,
-                        true,
-                    );
-                }
+                let title = format!(
+                    "已单点解除固定：{}（其他固定点保持不变，可撤销）",
+                    ui.scene.node_by_id(&id).map_or("账户", |n| &n.label)
+                );
+                show_node_page(w, ui, &id, 0, &title, true);
                 paint_viewport(w, ui);
             }
         }
@@ -4169,9 +4321,21 @@ fn main() -> Res<()> {
     {
         let weak_scr = w.as_weak();
         let ui_scr = Rc::clone(&ui);
+        let settle = slint::Timer::default();
         w.on_canvas_scroll(move |dy, sx, sy| {
             if let Some(w) = weak_scr.upgrade() {
                 handle_canvas_scroll(&w, &mut ui_scr.borrow_mut(), dy, sx, sy);
+                let weak = weak_scr.clone();
+                let state = Rc::clone(&ui_scr);
+                settle.start(
+                    slint::TimerMode::SingleShot,
+                    std::time::Duration::from_millis(90),
+                    move || {
+                        if let Some(w) = weak.upgrade() {
+                            settle_zoom(&w, &mut state.borrow_mut());
+                        }
+                    },
+                );
             }
         });
     }
@@ -4748,7 +4912,7 @@ fn p4_dual_task_canvas_isolation_and_reopen_slint() {
     assert!(w.get_detail().contains("任务「t1」画布"));
     assert_eq!(ui.active_task_name, "t1");
     assert_eq!(
-        ui.active_task_events.as_ref().map(Vec::len),
+        ui.active_task_events.as_ref().map(|v| v.len()),
         Some(t1_event_count)
     );
     assert_eq!(w.get_tier_stats().as_str(), t1_tier_stats.as_str());
@@ -5134,9 +5298,11 @@ fn p46_management_no_internal_ids_and_strong_identity_ui_flow() {
     assert_eq!(w.get_account_list().row_count(), 1);
     assert!(!w.get_account_list().row_data(0).unwrap().identity_verified);
 
+    let folded_key =
+        trace_core::graph::principal_node_key(&ui.last_snapshot.as_ref().unwrap().principals[0].id);
     // 未核实身份前按主体折叠不得折成「宏远联合社[主体]」
     dispatch_action(&w, &mut ui, &worker, "toggle_fold_principal");
-    assert!(ui.scene.node_by_id("宏远联合社[主体]").is_none());
+    assert!(ui.scene.node_by_id(&folded_key).is_none());
 
     // 点击「人工核实身份」与「核实账户归属」（自动作用于当前选中行，零内部 ID 输入！）
     step(&w, &mut ui, &worker, "verify_selected_principal");
@@ -5149,14 +5315,14 @@ fn p46_management_no_internal_ids_and_strong_identity_ui_flow() {
     step(&w, &mut ui, &worker, "verify_selected_account");
     assert!(w.get_account_list().row_data(0).unwrap().identity_verified);
     assert!(
-        ui.scene.node_by_id("宏远联合社[主体]").is_some(),
+        ui.scene.node_by_id(&folded_key).is_some(),
         "核实身份与账户归属后主体折叠生效"
     );
 
     // 撤销账户归属核实 -> 恢复分列且写入身份留痕
     w.set_identity_revoke_reason("核实底档变更".into());
     step(&w, &mut ui, &worker, "unlink_selected_account");
-    assert!(ui.scene.node_by_id("宏远联合社[主体]").is_none());
+    assert!(ui.scene.node_by_id(&folded_key).is_none());
     assert!(ui.scene.node_by_id("A").is_some());
     assert!(!ui
         .last_snapshot
@@ -5203,3 +5369,6 @@ fn p46_management_no_internal_ids_and_strong_identity_ui_flow() {
     worker.shutdown();
     let _ = std::fs::remove_file(&db_path);
 }
+
+#[cfg(test)]
+mod interaction_tests;

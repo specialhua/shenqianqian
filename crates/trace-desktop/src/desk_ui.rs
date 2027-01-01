@@ -31,7 +31,6 @@ slint::slint! {
         pending: bool,
         owner-text: string,
         summary-text: string,
-        selected: bool,
     }
 
     export struct HistoryEntryItem {
@@ -416,6 +415,11 @@ slint::slint! {
         in property <int> table-tab: 0;
         in property <int> table-font-size: 12;
         in property <[LedgerRowItem]> table-rows;
+        in property <string> selected-event;
+        in-out property <int> evidence-page: 0;
+        in-out property <int> evidence-pages: 0;
+        in-out property <string> evidence-from;
+        in-out property <string> evidence-to;
         in property <int> col-w0: 126;
         in property <int> col-w1: 78;
         in property <int> col-w2: 78;
@@ -975,11 +979,14 @@ slint::slint! {
                     }
 
                     // 可横纵滚动真实表格主体
-                    Flickable {
+                    ledger-viewport := Flickable {
                         x: 0px;
                         y: 34px;
                         width: 100%;
                         height: max(80px, parent.height - 34px);
+                        // 固定 30px 行高。仅实例化可见行及上下缓冲，保留表头和横向列宽拖动。
+                        property <int> first-row: max(0, min(root.table-rows.length, floor(-self.viewport-y / 30px) - 2));
+                        property <int> window-size: min(root.table-rows.length - self.first-row, ceil(self.height / 30px) + 4);
                         viewport-width: max(self.width, root.table-total-w * 1px);
                         viewport-height: max(self.height, (32 + root.table-rows.length * 30 + 16) * 1px);
                         viewport-x <=> root.table-scroll-x;
@@ -1063,31 +1070,34 @@ slint::slint! {
                         }
 
                         // 数据行
-                        for row[idx] in root.table-rows : Rectangle {
+                        for slot in ledger-viewport.window-size : Rectangle {
+                            property <int> idx: ledger-viewport.first-row + slot;
+                            property <LedgerRowItem> entry-data: root.table-rows[idx];
+                            property <bool> highlighted: entry-data.event-id == root.selected-event;
                             x: 0px;
                             y: (30 + idx * 30) * 1px;
                             width: max(parent.width, root.table-total-w * 1px);
                             height: 30px;
-                            background: row.selected
+                            background: highlighted
                                 ? #e2effa
-                                : (row.pending ? #fffbeb : (Math.mod(idx, 2) == 0 ? #ffffff : #f9fbfd));
+                                : (entry-data.pending ? #fffbeb : (Math.mod(idx, 2) == 0 ? #ffffff : #f9fbfd));
                             Rectangle { x: 0px; y: parent.height - 1px; width: 100%; height: 1px; background: #edf1f6; }
 
                             HorizontalLayout {
                                 padding-left: 8px; padding-right: 8px; spacing: 0px;
-                                Text { width: root.col-w0 * 1px; text: row.time-text; font-size: root.table-font-size * 1px; color: #334155; vertical-alignment: center; overflow: elide; }
-                                Text { width: root.col-w1 * 1px; text: row.src-text; font-size: root.table-font-size * 1px; font-weight: row.selected ? 700 : 500; color: #1e293b; vertical-alignment: center; overflow: elide; }
-                                Text { width: root.col-w2 * 1px; text: row.dst-text; font-size: root.table-font-size * 1px; font-weight: row.selected ? 700 : 500; color: #1e293b; vertical-alignment: center; overflow: elide; }
-                                Text { width: root.col-w3 * 1px; text: row.amount-text; font-size: root.table-font-size * 1px; font-weight: 700; color: #0f4c5c; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
-                                Text { width: root.col-w4 * 1px; text: "  " + row.status-text; font-size: (root.table-font-size - 1) * 1px; font-weight: 600; color: row.pending ? #b45309 : #0f766e; vertical-alignment: center; overflow: elide; }
-                                Text { width: root.col-w5 * 1px; text: row.owner-text; font-size: root.table-font-size * 1px; color: #475569; vertical-alignment: center; overflow: elide; }
-                                Text { width: root.col-w6 * 1px; text: row.summary-text; font-size: (root.table-font-size - 0.5) * 1px; color: #475569; vertical-alignment: center; overflow: elide; }
+                                Text { width: root.col-w0 * 1px; text: entry-data.time-text; font-size: root.table-font-size * 1px; color: #334155; vertical-alignment: center; overflow: elide; }
+                                Text { width: root.col-w1 * 1px; text: entry-data.src-text; font-size: root.table-font-size * 1px; font-weight: highlighted ? 700 : 500; color: #1e293b; vertical-alignment: center; overflow: elide; }
+                                Text { width: root.col-w2 * 1px; text: entry-data.dst-text; font-size: root.table-font-size * 1px; font-weight: highlighted ? 700 : 500; color: #1e293b; vertical-alignment: center; overflow: elide; }
+                                Text { width: root.col-w3 * 1px; text: entry-data.amount-text; font-size: root.table-font-size * 1px; font-weight: 700; color: #0f4c5c; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
+                                Text { width: root.col-w4 * 1px; text: "  " + entry-data.status-text; font-size: (root.table-font-size - 1) * 1px; font-weight: 600; color: entry-data.pending ? #b45309 : #0f766e; vertical-alignment: center; overflow: elide; }
+                                Text { width: root.col-w5 * 1px; text: entry-data.owner-text; font-size: root.table-font-size * 1px; color: #475569; vertical-alignment: center; overflow: elide; }
+                                Text { width: root.col-w6 * 1px; text: entry-data.summary-text; font-size: (root.table-font-size - 0.5) * 1px; color: #475569; vertical-alignment: center; overflow: elide; }
                             }
 
                             TouchArea {
                                 width: 100%; height: 100%;
                                 mouse-cursor: pointer;
-                                clicked => { root.select-table-row(row.event-id); }
+                                clicked => { root.select-table-row(entry-data.event-id); }
                             }
                         }
 
@@ -1728,6 +1738,12 @@ slint::slint! {
                     }
                 }
 
+                if root.evidence-pages > 1 : HorizontalLayout {
+                    spacing: 4px;
+                    PillBtn { text: "上一页"; enabled: root.evidence-page > 0; clicked => { root.action("evidence_prev"); } }
+                    Text { text: (root.evidence-page + 1) + " / " + root.evidence-pages; color: #334155; font-size: 12px; horizontal-alignment: center; vertical-alignment: center; }
+                    PillBtn { text: "下一页"; enabled: root.evidence-page + 1 < root.evidence-pages; clicked => { root.action("evidence_next"); } }
+                }
                 TextEdit {
                     vertical-stretch: 1;
                     text: root.detail;

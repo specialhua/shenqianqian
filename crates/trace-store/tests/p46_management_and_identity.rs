@@ -600,7 +600,9 @@ fn p46_independent_acceptance_sample_full_lifecycle() {
         &st.identity_context_in_project("p_main").unwrap(),
     );
     assert!(
-        !proj_still_unverified.visible_nodes.contains("张某[主体]"),
+        !proj_still_unverified
+            .visible_nodes
+            .contains(&trace_core::graph::principal_node_key(&p_z_noid.id)),
         "仅取得流水但缺证件仍为身份待核，绝不得折叠合并甲乙"
     );
 
@@ -655,17 +657,19 @@ fn p46_independent_acceptance_sample_full_lifecycle() {
         &BTreeSet::new(),
         &id_ctx_verified,
     );
-    assert!(proj_principal.visible_nodes.contains("张某[主体]"));
+    assert!(proj_principal
+        .visible_nodes
+        .contains(&trace_core::graph::principal_node_key(&p_z_noid.id)));
     let zhang_total_cnt: usize = proj_principal
         .visible_edges
         .iter()
-        .filter(|((_, dst), _)| dst == "张某[主体]")
+        .filter(|((_, dst), _)| dst == &trace_core::graph::principal_node_key(&p_z_noid.id))
         .map(|(_, e)| e.count())
         .sum();
     let zhang_total_amt: i128 = proj_principal
         .visible_edges
         .iter()
-        .filter(|((_, dst), _)| dst == "张某[主体]")
+        .filter(|((_, dst), _)| dst == &trace_core::graph::principal_node_key(&p_z_noid.id))
         .map(|(_, e)| e.amount())
         .sum();
     assert_eq!(zhang_total_cnt, 4, "主体视图应合并甲乙共 4 笔");
@@ -683,7 +687,9 @@ fn p46_independent_acceptance_sample_full_lifecycle() {
     );
     assert!(proj_account.visible_nodes.contains(card_j));
     assert!(proj_account.visible_nodes.contains(card_y));
-    assert!(!proj_account.visible_nodes.contains("张某[主体]"));
+    assert!(!proj_account
+        .visible_nodes
+        .contains(&trace_core::graph::principal_node_key(&p_z_noid.id)));
 
     // 5. 验收点五：撤销乙归属 -> 立即恢复甲乙分列，原始流水 obs 丝毫不变，且写入身份留痕
     let obs_before = st.rows_in_project("p_main").unwrap();
@@ -708,7 +714,7 @@ fn p46_independent_acceptance_sample_full_lifecycle() {
     let zhang_after_revoke_amt: i128 = proj_after_revoke
         .visible_edges
         .iter()
-        .filter(|((_, dst), _)| dst == "张某[主体]")
+        .filter(|((_, dst), _)| dst == &trace_core::graph::principal_node_key(&p_z_noid.id))
         .map(|(_, e)| e.amount())
         .sum();
     assert_eq!(

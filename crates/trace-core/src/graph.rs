@@ -296,6 +296,9 @@ impl DirectedEdge {
 
 #[derive(Clone, Debug)]
 pub struct GraphProjection {
+    /// 展示名不参加聚合。隐藏、固定、选中都引用稳定节点键。
+    pub node_labels: BTreeMap<String, String>,
+    pub event_edges: BTreeMap<String, (String, String)>,
     pub project_stats: SetStats,
     /// 项目全量证据中已导入本方流水的账户集合（绝不随筛选、任务或隐藏节点改变）
     pub project_own_ledger_accounts: BTreeSet<String>,
@@ -309,6 +312,16 @@ pub struct GraphProjection {
     pub visible_nodes: BTreeSet<String>,
     /// 缺对手或掩码对手的独立事件（绝不合并为公共“未知”节点）
     pub unknown_counterparty_events: Vec<Event>,
+}
+
+pub fn principal_node_key(pid: &str) -> String {
+    format!("@principal:{pid}")
+}
+
+impl GraphProjection {
+    pub fn label<'a>(&'a self, key: &'a str) -> &'a str {
+        self.node_labels.get(key).map(String::as_str).unwrap_or(key)
+    }
 }
 
 fn dedup_events_by_id(events: &[Event]) -> Vec<Event> {
@@ -378,11 +391,20 @@ pub fn project_three_tier_with_identity(
     let proj_dedup = dedup_events_by_id(project_events);
     let project_stats = compute_set_stats_deduped(&proj_dedup);
 
-    let map_node = |acct: &str, stamp: &str| -> String {
+    let mut node_labels = BTreeMap::new();
+    let mut event_edges = BTreeMap::new();
+    let mut map_node = |acct: &str, stamp: &str| {
         if filter.fold_by_principal {
-            if let Some((_pid, pname)) = id_ctx.principal_for_account_on_date(acct, stamp) {
-                return format!("{pname}[主体]");
+            if let Some((pid, name)) = id_ctx.principal_for_account_on_date(acct, stamp) {
+                let key = principal_node_key(&pid);
+                node_labels.insert(key.clone(), format!("{name}[主体]"));
+                return key;
             }
+        }
+        if acct.starts_with("@principal:") || acct.starts_with("@account:") {
+            let key = format!("@account:{acct}");
+            node_labels.insert(key.clone(), acct.to_owned());
+            return key;
         }
         acct.to_owned()
     };
@@ -465,6 +487,7 @@ pub fn project_three_tier_with_identity(
             } else {
                 visible_nodes.insert(view_src.clone());
                 visible_nodes.insert(view_dst.clone());
+                event_edges.insert(e.stable_event_id(), key.clone());
                 let entry = visible_edges.entry(key).or_insert_with(|| DirectedEdge {
                     src: view_src,
                     dst: view_dst,
@@ -491,7 +514,23 @@ pub fn project_three_tier_with_identity(
 
     let visible_stats = compute_set_stats_deduped(&visible_events);
 
+    // 编号仅用于对照同名节点，绝不保存为身份凭据。
+    let mut by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (key, label) in &node_labels {
+        if key.starts_with("@principal:") {
+            by_name.entry(label.clone()).or_default().push(key.clone());
+        }
+    }
+    for (label, keys) in by_name {
+        if keys.len() > 1 {
+            for (i, key) in keys.into_iter().enumerate() {
+                node_labels.insert(key, format!("{label}·{}", i + 1));
+            }
+        }
+    }
     GraphProjection {
+        node_labels,
+        event_edges,
         project_stats,
         project_own_ledger_accounts,
         task_stats,
@@ -538,10 +577,21 @@ pub fn format_edge_detail(
     edge: &DirectedEdge,
     match_reasons: &BTreeMap<String, Vec<String>>,
 ) -> String {
+    format_edge_page(edge, match_reasons, 0..edge.count(), &edge.src, &edge.dst)
+}
+
+/// 只格式化本页证据，汇总金额与笔数仍取整条边。
+pub fn format_edge_page(
+    edge: &DirectedEdge,
+    match_reasons: &BTreeMap<String, Vec<String>>,
+    range: std::ops::Range<usize>,
+    src: &str,
+    dst: &str,
+) -> String {
     let mut out = format!(
         "【有向边查证】{} → {}  |  {} 笔  |  合计 {} 元 ({})  |  共 {} 条证据行\n",
-        edge.src,
-        edge.dst,
+        src,
+        dst,
         edge.count(),
         yuan(edge.amount()),
         edge.currency,
@@ -555,7 +605,13 @@ pub fn format_edge_detail(
     }
     out.push_str("（金额为单币种内按去重事件计一次的发生额，严禁与反向边净额抵消，也不代表财政本金归属）\n\n");
 
-    for (idx, ev) in edge.events.iter().enumerate() {
+    for (idx, ev) in edge
+        .events
+        .iter()
+        .enumerate()
+        .skip(range.start)
+        .take(range.len())
+    {
         let has_payer = ev.refs.iter().any(|r| r.owner == r.src);
         let has_payee = ev.refs.iter().any(|r| r.owner == r.dst);
         let proof = match (has_payer, has_payee) {
@@ -595,6 +651,17 @@ pub fn format_node_detail_with_rendered(
     is_pinned: bool,
     rendered_edges: Option<&BTreeSet<(String, String)>>,
 ) -> String {
+    format_node_page(account, proj, is_pinned, rendered_edges, 0..usize::MAX).0
+}
+
+/// 依次分页已绘制流入、流出、截断、未具名及待核记录。每页保留完整统计。
+pub fn format_node_page(
+    account: &str,
+    proj: &GraphProjection,
+    is_pinned: bool,
+    rendered_edges: Option<&BTreeSet<(String, String)>>,
+    page: std::ops::Range<usize>,
+) -> (String, usize) {
     let has_own_ledger = proj.project_own_ledger_accounts.contains(account);
     let ledger_status = if has_own_ledger {
         "已取得本方账簿（期间完整性仍需核对）"
@@ -647,8 +714,9 @@ pub fn format_node_detail_with_rendered(
     let omitted_out_count: usize = omitted_out.iter().map(|e| e.count()).sum();
     let omitted_out_total: i128 = omitted_out.iter().map(|e| e.amount()).sum();
 
+    let display = proj.label(account);
     let mut s = format!(
-        "【节点收支查证】账户：{account}  |  {ledger_status}  |  {pin_status}\n\
+        "【节点收支查证】账户：{display}  |  {ledger_status}  |  {pin_status}\n\
          画布已绘制流入：{drawn_in_count} 笔，{} 元  |  画布已绘制流出：{drawn_out_count} 笔，{} 元\n",
         yuan(drawn_in_total),
         yuan(drawn_out_total),
@@ -664,40 +732,54 @@ pub fn format_node_detail_with_rendered(
             yuan(drawn_out_total + omitted_out_total),
         ));
     }
-    if !drawn_in.is_empty() {
+    let mut total = 0;
+    let mut section = |count: usize| {
+        let offset = total;
+        total += count;
+        page.start.saturating_sub(offset).min(count)..page.end.saturating_sub(offset).min(count)
+    };
+    let items = section(drawn_in.len());
+    if !items.is_empty() {
         s.push_str("\n  ▶ 已绘制流入来源（按金额降序）：\n");
-        for e in &drawn_in {
+        for e in &drawn_in[items] {
             s.push_str(&format!(
-                "    {} → {account}  {} 元  （{} 笔，{} 条证据）\n",
-                e.src,
+                "    {} → {display}  {} 元  （{} 笔，{} 条证据）\n",
+                proj.label(&e.src),
                 yuan(e.amount()),
                 e.count(),
                 e.total_evidence_rows()
             ));
         }
     }
-    if !drawn_out.is_empty() {
+    let items = section(drawn_out.len());
+    if !items.is_empty() {
         s.push_str("\n  ▶ 已绘制流出去向（按金额降序）：\n");
-        for e in &drawn_out {
+        for e in &drawn_out[items] {
             s.push_str(&format!(
-                "    {account} → {}  {} 元  （{} 笔，{} 条证据）\n",
-                e.dst,
+                "    {display} → {}  {} 元  （{} 笔，{} 条证据）\n",
+                proj.label(&e.dst),
                 yuan(e.amount()),
                 e.count(),
                 e.total_evidence_rows()
             ));
         }
     }
-    if !omitted_in.is_empty() || !omitted_out.is_empty() {
+    let items = section(omitted_in.len() + omitted_out.len());
+    if !items.is_empty() {
         s.push_str(&format!(
             "\n  ▶ 因画布截断未绘制的边（共 {} 条，未计入已绘制小计）：\n",
             omitted_in.len() + omitted_out.len()
         ));
-        for e in omitted_in.iter().chain(omitted_out.iter()) {
+        for e in omitted_in
+            .iter()
+            .chain(omitted_out.iter())
+            .skip(items.start)
+            .take(items.len())
+        {
             s.push_str(&format!(
                 "    {} → {}  {} 元  （{} 笔，{} 条证据）\n",
-                e.src,
-                e.dst,
+                proj.label(&e.src),
+                proj.label(&e.dst),
                 yuan(e.amount()),
                 e.count(),
                 e.total_evidence_rows()
@@ -711,12 +793,13 @@ pub fn format_node_detail_with_rendered(
         .iter()
         .filter(|e| e.row.owner == account)
         .collect();
-    if !own_unknowns.is_empty() {
+    let items = section(own_unknowns.len());
+    if !items.is_empty() {
         s.push_str(&format!(
             "\n  ▶ 无具名对手记录（{} 笔，独立展示、绝不并入公共未知节点）：\n",
             own_unknowns.len()
         ));
-        for ev in own_unknowns {
+        for ev in &own_unknowns[items] {
             let dir = if ev.row.dst == account { "收" } else { "付" };
             let other = if ev.row.dst == account {
                 &ev.row.src
@@ -743,12 +826,13 @@ pub fn format_node_detail_with_rendered(
         .iter()
         .filter(|e| e.pending && (e.row.src == account || e.row.dst == account))
         .collect();
-    if !pending_own.is_empty() {
+    let items = section(pending_own.len());
+    if !items.is_empty() {
         s.push_str(&format!(
             "\n  ▶ 待核候选记录（{} 条，未计入确定收支）：\n",
             pending_own.len()
         ));
-        for ev in pending_own {
+        for ev in &pending_own[items] {
             s.push_str(&format!(
                 "    {}  {} → {}  {} 元  {}\n",
                 ev.row.stamp,
@@ -760,7 +844,7 @@ pub fn format_node_detail_with_rendered(
         }
     }
 
-    s
+    (s, total)
 }
 
 #[cfg(test)]
@@ -1215,6 +1299,57 @@ mod tests {
 
     /// P4 核心测试 3：无卡号/空卡号账户级流水单独筛选，以及已确认主体可选折叠（不修改原行）。
     #[test]
+    fn p470_same_name_distinct_principals() {
+        let mut rows = vec![];
+        let mut accts = vec![];
+        for i in 1..=2 {
+            let dst = format!("DEST{i}");
+            rows.push(mk_row(
+                &format!("s:{i}"),
+                "HUB",
+                "HUB",
+                &dst,
+                "2025-06-01 10:00:00",
+                100 * i,
+                "同名",
+                "",
+            ));
+            accts.push(crate::ConfirmedAccountIdentity {
+                account_id: format!("a{i}"),
+                ledger_key: dst,
+                master_account: None,
+                principal_id: Some(format!("p{i}")),
+                principal_name: Some("同名".into()),
+                principal_verified: true,
+            });
+        }
+        let ctx = IdentityContext::from_confirmed(accts, vec![]);
+        let ev = resolve_events(&rows, &[], MatchConfig::default());
+        let project = |hidden| {
+            project_three_tier_with_identity(
+                &ev,
+                None,
+                &GraphFilter {
+                    fold_by_principal: true,
+                    ..Default::default()
+                },
+                &hidden,
+                &ctx,
+            )
+        };
+        let p = project(BTreeSet::new());
+        let one = principal_node_key("p1");
+        let two = principal_node_key("p2");
+        assert_ne!(p.label(&one), p.label(&two));
+        assert_eq!(p.visible_edges[&("HUB".into(), one.clone())].amount(), 100);
+        assert_eq!(p.visible_edges[&("HUB".into(), two.clone())].amount(), 200);
+        let single = project(BTreeSet::from([one]));
+        assert_eq!(single.visible_edges.len(), 1);
+        assert!(single.visible_nodes.contains(&two));
+        assert_eq!(single.project_stats, p.project_stats);
+    }
+
+    #[test]
     fn p4_blank_card_filter_and_optional_principal_folding() {
         let mut r_card = mk_row(
             "b1:2",
@@ -1302,8 +1437,8 @@ mod tests {
         };
         let proj_fold =
             project_three_tier_with_identity(&evs, None, &fold_filt, &BTreeSet::new(), &id_ctx);
-        assert!(proj_fold.visible_nodes.contains("张三[主体]"));
-        let zs_to_c = &proj_fold.visible_edges[&("张三[主体]".into(), "ACC_C".into())];
+        assert!(proj_fold.visible_nodes.contains("@principal:p_zs"));
+        let zs_to_c = &proj_fold.visible_edges[&("@principal:p_zs".into(), "ACC_C".into())];
         assert_eq!(zs_to_c.count(), 2);
         assert_eq!(zs_to_c.amount(), 30_000);
         // 原行账号未篡改

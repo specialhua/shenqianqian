@@ -279,7 +279,13 @@ fn main() -> Res<()> {
                     project_three_tier_with_identity(&evs, None, &filt, &BTreeSet::new(), &id_ctx);
                 println!("【项目 {pid} 按已确认主体折叠视图（原行未篡改）】");
                 for ((a, b), edge) in &proj.visible_edges {
-                    println!("{a} → {b}  {} 元  {} 笔", yuan(edge.amount()), edge.count());
+                    println!(
+                        "{} → {}  {} 元  {} 笔",
+                        proj.label(a),
+                        proj.label(b),
+                        yuan(edge.amount()),
+                        edge.count()
+                    );
                 }
             } else {
                 print!("{}", report(&evs));

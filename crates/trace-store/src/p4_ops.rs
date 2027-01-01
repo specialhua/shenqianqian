@@ -454,10 +454,10 @@ pub(crate) fn prune_derived_canvas_and_task_state_in_project(
     let mut surviving_canvas_keys = surviving_accounts.clone();
     if !surviving_accounts.is_empty() {
         let mut q = tx.prepare(
-            "SELECT a.ledger_key, a.master_account, p.name
+            "SELECT a.ledger_key, a.master_account, p.id
              FROM accounts a
              INNER JOIN principals p ON p.id = a.principal_id AND p.project_id = a.project_id
-             WHERE a.project_id = ?1 AND a.confirmed = 1",
+             WHERE a.project_id = ?1 AND a.confirmed = 1 AND a.identity_status = 'verified' AND p.identity_status = 'verified'",
         )?;
         let rows = q.query_map([project_id], |r| {
             Ok((
@@ -473,7 +473,7 @@ pub(crate) fn prune_derived_canvas_and_task_state_in_project(
                     .as_deref()
                     .is_some_and(|m| surviving_accounts.contains(m));
             if alive && !pname.trim().is_empty() {
-                surviving_canvas_keys.insert(format!("{pname}[主体]"));
+                surviving_canvas_keys.insert(trace_core::graph::principal_node_key(&pname));
             }
         }
     }

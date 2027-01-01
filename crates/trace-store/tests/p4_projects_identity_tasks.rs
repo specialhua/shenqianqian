@@ -797,7 +797,9 @@ fn p4_3_personnel_four_tier_privacy_id_confirm_card_validity_backfill_blank_filt
         &id_ctx_unverified,
     );
     assert!(
-        !unverified_fold.visible_nodes.contains("张三[主体]"),
+        !unverified_fold
+            .visible_nodes
+            .contains(&trace_core::graph::principal_node_key(&p_zs.id)),
         "P4.6红线：未完成独立证件身份核实前，即使已挂接人员也绝不得折叠成主体节点"
     );
 
@@ -838,8 +840,13 @@ fn p4_3_personnel_four_tier_privacy_id_confirm_card_validity_backfill_blank_filt
         &BTreeSet::new(),
         &id_ctx,
     );
-    assert!(fold_proj.visible_nodes.contains("张三[主体]"));
-    let folded_edge = &fold_proj.visible_edges[&("ACC_JIA".into(), "张三[主体]".into())];
+    assert!(fold_proj
+        .visible_nodes
+        .contains(&trace_core::graph::principal_node_key(&p_zs.id)));
+    let folded_edge = &fold_proj.visible_edges[&(
+        "ACC_JIA".into(),
+        trace_core::graph::principal_node_key(&p_zs.id),
+    )];
     assert!(folded_edge.count() >= 2);
     assert_eq!(st.rows().unwrap(), obs_before);
 

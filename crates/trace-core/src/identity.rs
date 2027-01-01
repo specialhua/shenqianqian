@@ -895,11 +895,11 @@ mod tests {
             100
         );
         assert_eq!(
-            proj.visible_edges[&("SRC".into(), "张三[主体]".into())].amount(),
+            proj.visible_edges[&("SRC".into(), "@principal:p_zs".into())].amount(),
             200
         );
         assert_eq!(
-            proj.visible_edges[&("SRC".into(), "李四[主体]".into())].amount(),
+            proj.visible_edges[&("SRC".into(), "@principal:p_ls".into())].amount(),
             300
         );
 

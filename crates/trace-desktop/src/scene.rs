@@ -10,10 +10,7 @@
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
-use trace_core::{
-    format_edge_detail, format_node_detail_with_rendered, layout, yuan, DirectedEdge,
-    GraphProjection,
-};
+use trace_core::{layout, yuan, DirectedEdge, GraphProjection};
 
 pub const NODE_W: f32 = 134.0;
 pub const NODE_H: f32 = 50.0;
@@ -296,6 +293,7 @@ impl Rect {
 
 #[derive(Clone, Debug)]
 pub struct SceneNode {
+    pub label: String,
     pub id: String,
     pub wx: f32,
     pub wy: f32,
@@ -1444,6 +1442,7 @@ impl GraphScene {
         for id in &selected_node_set {
             let (wx, wy) = placed_coords[id];
             nodes.push(SceneNode {
+                label: proj.label(id).to_owned(),
                 id: id.clone(),
                 wx,
                 wy,
@@ -1503,7 +1502,24 @@ impl GraphScene {
 
     /// 拖动单个节点（含固定节点）：仅动被拖节点，其他节点保持不动；遇到其他节点时作为碰撞体就近避让，松手零重叠。
     /// 纯几何更新：不克隆 Snapshot、不扫描事件、不格式化详情。
+    #[cfg(test)]
     pub fn move_node(
+        &mut self,
+        id: &str,
+        x: f32,
+        y: f32,
+        state: &mut CanvasLayoutState,
+        vp: &Viewport,
+    ) -> bool {
+        if !self.preview_move(id, x, y, state, vp) {
+            return false;
+        }
+        self.reroute_geometry(vp);
+        true
+    }
+
+    /// 拖动只移动相邻边。鼠标释放后统一恢复精确避让。
+    pub fn preview_move(
         &mut self,
         id: &str,
         desired_wx: f32,
@@ -1523,11 +1539,39 @@ impl GraphScene {
             .collect();
         let (rx, ry) = resolve_node_collider(desired_wx, desired_wy, &others, vp);
         let node = &mut self.nodes[target_idx];
+        let delta = (rx - node.wx, ry - node.wy);
         node.wx = rx;
         node.wy = ry;
         node.pinned = true;
         layout_state.pin_node(id, rx, ry);
-        self.reroute_geometry(vp);
+        let (ew, eh) = vp.effective_node_world_size(NODE_W, NODE_H);
+        for edge in &mut self.edges {
+            if edge.src != id && edge.dst != id {
+                continue;
+            }
+            if edge.src == edge.dst {
+                for p in &mut edge.points {
+                    p.0 += delta.0;
+                    p.1 += delta.1;
+                }
+            } else {
+                let Some(src) = self.nodes.iter().find(|n| n.id == edge.src) else {
+                    continue;
+                };
+                let Some(dst) = self.nodes.iter().find(|n| n.id == edge.dst) else {
+                    continue;
+                };
+                let start = clip_ray_to_box(src.wx, src.wy, ew * 0.5, eh * 0.5, dst.wx, dst.wy, 1.);
+                let end = clip_ray_to_box(dst.wx, dst.wy, ew * 0.5, eh * 0.5, src.wx, src.wy, 1.);
+                edge.points.clear();
+                edge.points.extend([start, end]);
+                let len = (end.0 - start.0).hypot(end.1 - start.1).max(0.001);
+                edge.arrow_dir = ((end.0 - start.0) / len, (end.1 - start.1) / len);
+            }
+            edge.arrow_tip = *edge.points.last().unwrap();
+            edge.anchor_mid = polyline_midpoint(&edge.points);
+            (edge.label_cx, edge.label_cy) = edge.anchor_mid;
+        }
         true
     }
 
@@ -1612,26 +1656,16 @@ impl GraphScene {
     }
 
     /// 按需格式化节点详情（仅在点击节点时调用，与画布已绘制/未绘制口径严格一致）。
+    #[cfg(test)]
     pub fn format_node_detail(&self, id: &str, proj: &GraphProjection) -> Option<String> {
         let node = self.node_by_id(id)?;
         let rendered = self.rendered_edge_keys();
-        Some(format_node_detail_with_rendered(
+        Some(trace_core::format_node_detail_with_rendered(
             id,
             proj,
             node.pinned,
             Some(&rendered),
         ))
-    }
-
-    /// 按需格式化有向边详情（仅在点击边/标签时调用）。
-    pub fn format_edge_detail(
-        &self,
-        src: &str,
-        dst: &str,
-        proj: &GraphProjection,
-    ) -> Option<String> {
-        let edge = proj.visible_edges.get(&(src.to_owned(), dst.to_owned()))?;
-        Some(format_edge_detail(edge, &proj.filtered_match_reasons))
     }
 
     /// 缩放感知命中检测（35%~250% 按实际屏幕矩形），与绘制顺序严格逆序一致：
@@ -1672,16 +1706,29 @@ impl GraphScene {
         self.nodes.iter().find(|n| n.id == id)
     }
 
-    #[cfg(test)]
     pub fn edge_by_key(&self, src: &str, dst: &str) -> Option<&SceneEdge> {
         self.edges.iter().find(|e| e.src == src && e.dst == dst)
     }
 
     /// 纯 CPU 栅格化全部连线、方向箭头与避让引导线（先裁剪视口外线段，保证平移与拖动帧时低开销）。
+    #[cfg(test)]
     pub fn rasterize(
         &self,
         vp: &Viewport,
         selected: Option<&HitTarget>,
+    ) -> SharedPixelBuffer<Rgb8Pixel> {
+        let mut buf = self.static_layer(vp, None);
+        if let Some(HitTarget::EdgeLine { src, dst } | HitTarget::EdgeLabel { src, dst }) = selected
+        {
+            self.draw_edges(vp, &mut buf, |e| e.src == *src && e.dst == *dst, true);
+        }
+        buf
+    }
+
+    pub fn static_layer(
+        &self,
+        vp: &Viewport,
+        exclude: Option<&str>,
     ) -> SharedPixelBuffer<Rgb8Pixel> {
         let w = vp.width.max(1);
         let h = vp.height.max(1);
@@ -1689,16 +1736,30 @@ impl GraphScene {
         let data = buf.make_mut_slice();
         data.fill(Rgb8Pixel::new(255, 255, 255));
 
+        self.draw_edges(
+            vp,
+            &mut buf,
+            |e| exclude.is_none_or(|id| e.src != id && e.dst != id),
+            false,
+        );
+        buf
+    }
+
+    pub fn draw_edges(
+        &self,
+        vp: &Viewport,
+        buf: &mut SharedPixelBuffer<Rgb8Pixel>,
+        include: impl Fn(&SceneEdge) -> bool,
+        is_selected: bool,
+    ) {
+        let w = buf.width() as i32;
+        let h = buf.height() as i32;
+        let data = buf.make_mut_slice();
         let clip_margin = 20.0_f32;
         let wf = w as f32;
         let hf = h as f32;
 
-        for e in &self.edges {
-            let is_selected = match selected {
-                Some(HitTarget::EdgeLabel { src, dst })
-                | Some(HitTarget::EdgeLine { src, dst }) => *src == e.src && *dst == e.dst,
-                _ => false,
-            };
+        for e in self.edges.iter().filter(|e| include(e)) {
             let color = if is_selected {
                 Rgb8Pixel::new(214, 73, 18)
             } else {
@@ -1756,8 +1817,6 @@ impl GraphScene {
                 draw_segment(data, w, h, mid_s, lbl_s, 0, Rgb8Pixel::new(190, 208, 214));
             }
         }
-
-        buf
     }
 }
 

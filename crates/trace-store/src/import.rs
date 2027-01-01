@@ -141,6 +141,8 @@ pub struct Batch {
     pub source_hash: String,
     /// 源流水工作表名（多 Sheet 文件中各表独立）。
     pub sheet_name: String,
+    /// 导入源文件名（如 `A.xlsx` / `某银行流水.xlsx`，供流水管理直接展示）。
+    pub source_filename: String,
     /// 映射方案版本与指纹（如 `standard-v1`、`legacy` 或 `map-v1:<fingerprint>`）。
     pub mapping_version: String,
     /// 实际生效的规则版本标识。
@@ -608,6 +610,7 @@ struct PreBatchInput {
     file_hash: String,
     source_hash: String,
     sheet_name: String,
+    source_filename: String,
     mapping_version: String,
     rules_version: String,
     rules_digest: String,
@@ -1734,6 +1737,7 @@ fn validate_pre_batch(pre: PreBatchInput, cfg: BalanceChainConfig) -> ImportOutc
         file_hash: pre.file_hash,
         source_hash: pre.source_hash,
         sheet_name: pre.sheet_name,
+        source_filename: pre.source_filename,
         mapping_version: pre.mapping_version,
         rules_version: pre.rules_version,
         rules_digest: pre.rules_digest,
@@ -2432,12 +2436,17 @@ pub fn inspect_with_config(path: &Path, legacy: bool, cfg: BalanceChainConfig) -
             }
         };
 
+    let source_filename = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     validate_pre_batch(
         PreBatchInput {
             batch_hash,
             file_hash,
             source_hash,
             sheet_name,
+            source_filename,
             mapping_version,
             rules_version,
             rules_digest,
@@ -2592,6 +2601,11 @@ pub fn inspect_standard_workbook_with_config(
             file_hash: sw.original_hash.clone(),
             source_hash,
             sheet_name,
+            source_filename: if !sw.original_name.trim().is_empty() {
+                sw.original_name.trim().to_owned()
+            } else {
+                sw.source_sheet.clone()
+            },
             mapping_version,
             rules_version: sw.rules_version.clone(),
             rules_digest: sw.rules_digest.clone(),

@@ -10,10 +10,10 @@ use crate::Res;
 use rusqlite::{params, Connection, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 pub const DEFAULT_PROJECT_ID: &str = "default";
 pub const DEFAULT_PROJECT_NAME: &str = "默认项目";
-pub const DEFAULT_RULE_VERSION: &str = "v1.2-p4";
+pub const DEFAULT_RULE_VERSION: &str = "v1.2-p4.6";
 
 pub fn now_utc_string() -> String {
     let secs = std::time::SystemTime::now()
@@ -275,12 +275,12 @@ fn extract_sheet_from_v1_evidences(evidences: &[String]) -> Option<String> {
     }
 }
 
-/// 空库直接初始化完整的 v3 结构（含默认项目 `default`）。
-pub fn create_v3_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+/// 空库直接初始化完整的 v4 结构（含默认项目 `default`、独立身份核实状态与身份审计留痕表）。
+pub fn create_v4_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     let now = now_utc_string();
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS info(uid TEXT PRIMARY KEY,revision INTEGER,version INTEGER);
- INSERT INTO info SELECT lower(hex(randomblob(16))),0,3 WHERE NOT EXISTS(SELECT 1 FROM info);
+ INSERT INTO info SELECT lower(hex(randomblob(16))),0,4 WHERE NOT EXISTS(SELECT 1 FROM info);
  CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY,detail TEXT NOT NULL,migrated_at TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS projects(
      id TEXT PRIMARY KEY,
@@ -306,7 +306,9 @@ pub fn create_v3_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
      acquired_at TEXT NOT NULL DEFAULT '',
      owner_hint TEXT NOT NULL DEFAULT '',
      period_summary TEXT NOT NULL DEFAULT '',
-     row_count_hint INTEGER NOT NULL DEFAULT 0
+     row_count_hint INTEGER NOT NULL DEFAULT 0,
+     source_filename TEXT NOT NULL DEFAULT '',
+     quality_summary TEXT NOT NULL DEFAULT ''
  );
  CREATE UNIQUE INDEX IF NOT EXISTS idx_batch_source_sheet ON batch(source_hash, sheet_name);
  CREATE TABLE IF NOT EXISTS project_batches(
@@ -371,6 +373,8 @@ pub fn create_v3_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
      b TEXT NOT NULL REFERENCES obs(id) ON DELETE CASCADE,
      kind TEXT NOT NULL,
      reason TEXT NOT NULL,
+     status TEXT NOT NULL DEFAULT 'active',
+     suspended_reason TEXT NOT NULL DEFAULT '',
      PRIMARY KEY(project_id, a, b)
  );
  CREATE INDEX IF NOT EXISTS idx_review_decisions_proj ON review_decisions(project_id);
@@ -396,6 +400,11 @@ pub fn create_v3_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
      id_number_masked TEXT NOT NULL DEFAULT '',
      phone_masked TEXT NOT NULL DEFAULT '',
      notes TEXT NOT NULL DEFAULT '',
+     identity_status TEXT NOT NULL DEFAULT 'unverified',
+     identity_basis TEXT NOT NULL DEFAULT '',
+     identity_verified_at TEXT NOT NULL DEFAULT '',
+     identity_revoked_at TEXT NOT NULL DEFAULT '',
+     identity_revoke_reason TEXT NOT NULL DEFAULT '',
      created_at TEXT NOT NULL
  );
  CREATE INDEX IF NOT EXISTS idx_principals_proj ON principals(project_id);
@@ -411,6 +420,11 @@ pub fn create_v3_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
      currency TEXT NOT NULL DEFAULT 'CNY',
      source_basis TEXT NOT NULL DEFAULT '',
      confirmed INTEGER NOT NULL DEFAULT 0,
+     identity_status TEXT NOT NULL DEFAULT 'unverified',
+     identity_basis TEXT NOT NULL DEFAULT '',
+     identity_verified_at TEXT NOT NULL DEFAULT '',
+     identity_revoked_at TEXT NOT NULL DEFAULT '',
+     identity_revoke_reason TEXT NOT NULL DEFAULT '',
      created_at TEXT NOT NULL,
      UNIQUE(project_id, ledger_key)
  );
@@ -432,6 +446,18 @@ pub fn create_v3_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
  );
  CREATE INDEX IF NOT EXISTS idx_account_cards_proj ON account_cards(project_id);
  CREATE INDEX IF NOT EXISTS idx_account_cards_card ON account_cards(project_id, card_no);
+ CREATE TABLE IF NOT EXISTS identity_history(
+     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     revision INTEGER NOT NULL,
+     target_kind TEXT NOT NULL,
+     target_id TEXT NOT NULL,
+     action TEXT NOT NULL,
+     basis TEXT NOT NULL DEFAULT '',
+     detail TEXT NOT NULL DEFAULT '',
+     created_at TEXT NOT NULL
+ );
+ CREATE INDEX IF NOT EXISTS idx_identity_history_proj ON identity_history(project_id, seq);
  CREATE TABLE IF NOT EXISTS stable_events(
      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
      stable_event_id TEXT NOT NULL,
@@ -462,7 +488,7 @@ pub fn create_v3_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
      direction TEXT NOT NULL DEFAULT 'forward',
      hop_window_days INTEGER,
      cutoff_date TEXT NOT NULL DEFAULT '',
-     rule_version TEXT NOT NULL DEFAULT 'v1.2-p4',
+     rule_version TEXT NOT NULL DEFAULT 'v1.2-p4.6',
      scope_batches_json TEXT NOT NULL DEFAULT '[]',
      known_accounts_json TEXT NOT NULL DEFAULT '[]',
      missing_counterparties_json TEXT NOT NULL DEFAULT '[]',
@@ -534,7 +560,7 @@ pub fn create_v3_schema(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         params![DEFAULT_PROJECT_ID, default_uid, DEFAULT_PROJECT_NAME, now],
     )?;
     tx.execute(
-        "INSERT OR IGNORE INTO schema_migrations(version,detail,migrated_at) VALUES(3,'initial v3 schema',?1)",
+        "INSERT OR IGNORE INTO schema_migrations(version,detail,migrated_at) VALUES(4,'initial v4 schema (P4.6 identity verification)',?1)",
         [now],
     )?;
     Ok(())
@@ -1026,26 +1052,144 @@ fn migrate_step_v2_to_v3(tx: &Transaction<'_>) -> Res<()> {
         "INSERT OR REPLACE INTO schema_migrations(version,detail,migrated_at) VALUES(3,'v2->v3 transactional migration',?1)",
         [now],
     )?;
-    let updated = tx.execute(
-        "UPDATE info SET version = ?1 WHERE version = 2",
-        [SCHEMA_VERSION],
-    )?;
+    let updated = tx.execute("UPDATE info SET version = 3 WHERE version = 2", [])?;
     if updated != 1 {
         return Err("迁移更新 info.version 至 v3 失败，已原子回滚".into());
     }
     Ok(())
 }
 
-/// 单一原子 `BEGIN IMMEDIATE` 事务内完成 v1 -> v3 或 v2 -> v3 迁移；任意失败整体回滚。
-pub fn migrate_to_v3(db: &mut Connection, from_version: i64) -> Res<()> {
+/// v3 -> v4 步骤（P4.6 独立身份核实状态、批次文件名/质量摘要、复核挂起与身份留痕表）：
+/// **硬红线**：旧 `principals` 与 `accounts` 即使已有 `confirmed = 1` 或已挂接人员，
+/// 迁移后 `identity_status` 必须严格保持 `'unverified'`，绝不得自动升级为已核实身份！
+fn migrate_step_v3_to_v4(tx: &Transaction<'_>) -> Res<()> {
+    let now = now_utc_string();
+
+    ensure_column(tx, "batch", "source_filename", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(tx, "batch", "quality_summary", "TEXT NOT NULL DEFAULT ''")?;
+    tx.execute(
+        "UPDATE batch
+         SET quality_summary = CASE WHEN quality_summary = '' THEN reconciled_summary ELSE quality_summary END,
+             source_filename = CASE WHEN source_filename = '' THEN sheet_name ELSE source_filename END",
+        [],
+    )?;
+
+    ensure_column(
+        tx,
+        "principals",
+        "identity_status",
+        "TEXT NOT NULL DEFAULT 'unverified'",
+    )?;
+    ensure_column(
+        tx,
+        "principals",
+        "identity_basis",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        tx,
+        "principals",
+        "identity_verified_at",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        tx,
+        "principals",
+        "identity_revoked_at",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        tx,
+        "principals",
+        "identity_revoke_reason",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+
+    ensure_column(
+        tx,
+        "accounts",
+        "identity_status",
+        "TEXT NOT NULL DEFAULT 'unverified'",
+    )?;
+    ensure_column(tx, "accounts", "identity_basis", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(
+        tx,
+        "accounts",
+        "identity_verified_at",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        tx,
+        "accounts",
+        "identity_revoked_at",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        tx,
+        "accounts",
+        "identity_revoke_reason",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+
+    ensure_column(
+        tx,
+        "review_decisions",
+        "status",
+        "TEXT NOT NULL DEFAULT 'active'",
+    )?;
+    ensure_column(
+        tx,
+        "review_decisions",
+        "suspended_reason",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS identity_history(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL,
+            target_kind TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            basis TEXT NOT NULL DEFAULT '',
+            detail TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_identity_history_proj ON identity_history(project_id, seq);",
+    )?;
+
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations(version,detail,migrated_at) VALUES(4,'v3->v4 transactional migration (P4.6 identity verification)',?1)",
+        [now],
+    )?;
+    let updated = tx.execute(
+        "UPDATE info SET version = ?1 WHERE version = 3",
+        [SCHEMA_VERSION],
+    )?;
+    if updated != 1 {
+        return Err("迁移更新 info.version 至 v4 失败，已原子回滚".into());
+    }
+    Ok(())
+}
+
+/// 单一原子 `BEGIN IMMEDIATE` 事务内完成 v1/v2/v3 -> v4 迁移；任意失败整体回滚。
+pub fn migrate_to_v4(db: &mut Connection, from_version: i64) -> Res<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if from_version == 1 {
-        migrate_step_v1_to_v2(&tx)?;
-        migrate_step_v2_to_v3(&tx)?;
-    } else if from_version == 2 {
-        migrate_step_v2_to_v3(&tx)?;
-    } else {
-        return Err(format!("不支持从 v{from_version} 迁移至 v{SCHEMA_VERSION}").into());
+    match from_version {
+        1 => {
+            migrate_step_v1_to_v2(&tx)?;
+            migrate_step_v2_to_v3(&tx)?;
+            migrate_step_v3_to_v4(&tx)?;
+        }
+        2 => {
+            migrate_step_v2_to_v3(&tx)?;
+            migrate_step_v3_to_v4(&tx)?;
+        }
+        3 => {
+            migrate_step_v3_to_v4(&tx)?;
+        }
+        _ => return Err(format!("不支持从 v{from_version} 迁移至 v{SCHEMA_VERSION}").into()),
     }
 
     {

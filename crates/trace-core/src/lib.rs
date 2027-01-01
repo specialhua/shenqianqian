@@ -21,7 +21,9 @@ pub use graph::{
     DirectedEdge, GraphFilter, GraphProjection, SetStats,
 };
 pub use identity::{
-    mask_id_number, ConfirmedAccountIdentity, ConfirmedCardBinding, IdentityContext,
+    classify_unlinkable_account, mask_id_number, resolve_counterparty_clues,
+    resolve_counterparty_clues_from_events, validate_complete_id_number, ConfirmedAccountIdentity,
+    ConfirmedCardBinding, CounterpartyClue, CounterpartyClueStatus, IdentityContext,
 };
 
 use petgraph::graphmap::DiGraphMap;
@@ -1600,6 +1602,7 @@ mod tests {
                 master_account: Some("ACC_B".into()),
                 principal_id: Some("p_b".into()),
                 principal_name: Some("李四".into()),
+                principal_verified: true,
             }],
             vec![ConfirmedCardBinding {
                 account_id: "acct_b".into(),

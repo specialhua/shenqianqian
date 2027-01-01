@@ -98,6 +98,12 @@ pub struct PrincipalRecord {
     pub has_id_number: bool,
     pub phone_masked: String,
     pub notes: String,
+    /// P4.6 独立身份核实状态：`"unverified"` | `"verified"` | `"revoked"`
+    pub identity_status: String,
+    pub identity_basis: String,
+    pub identity_verified_at: String,
+    pub identity_revoked_at: String,
+    pub identity_revoke_reason: String,
     pub created_at: String,
 }
 
@@ -113,10 +119,41 @@ pub struct AccountRecord {
     pub currency: String,
     pub source_basis: String,
     pub confirmed: bool,
+    /// P4.6 独立账户归属身份核实状态：`"unverified"` | `"verified"` | `"revoked"`
+    pub identity_status: String,
+    pub identity_basis: String,
+    pub identity_verified_at: String,
+    pub identity_revoked_at: String,
+    pub identity_revoke_reason: String,
     pub batch_count: usize,
     pub row_count: usize,
     pub blank_card_row_count: usize,
     pub created_at: String,
+}
+
+/// P4.6 身份核实 / 绑定 / 撤销 / 挂起审计留痕（按项目隔离、仅追加）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityHistoryEntry {
+    pub seq: i64,
+    pub project_id: String,
+    pub revision: i64,
+    pub target_kind: String,
+    pub target_id: String,
+    pub action: String,
+    pub basis: String,
+    pub detail: String,
+    pub created_at: String,
+}
+
+/// P4.6 因撤销身份或卡归属而被挂起复核的人工判断记录（保留双方原行定位与挂起原因）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuspendedDecisionRecord {
+    pub project_id: String,
+    pub a: String,
+    pub b: String,
+    pub kind: String,
+    pub reason: String,
+    pub suspended_reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

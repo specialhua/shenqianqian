@@ -15,9 +15,9 @@ use trace_store::import::{
     inspect, inspect_standard_workbook, Batch, BatchSummary, ImportOutcome, QuarantinedRow,
 };
 use trace_store::{
-    report, AccountCardRecord, AccountRecord, BatchRecord, IdentityMatchHint, ImportIdentityCheck,
-    ImportIdentityMergeSpec, PrincipalRecord, ProjectRecord, Store, TaskCanvasState, TaskRecord,
-    DEFAULT_PROJECT_ID,
+    report, AccountCardRecord, AccountRecord, BatchRecord, IdentityHistoryEntry, IdentityMatchHint,
+    ImportIdentityCheck, ImportIdentityMergeSpec, LocalBatchCatalogEntry, PrincipalRecord,
+    ProjectRecord, Store, SuspendedDecisionRecord, TaskCanvasState, TaskRecord, DEFAULT_PROJECT_ID,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +60,8 @@ pub struct Snapshot {
     pub principals: Vec<PrincipalRecord>,
     pub accounts: Vec<AccountRecord>,
     pub account_cards: Vec<AccountCardRecord>,
+    pub identity_history: Vec<IdentityHistoryEntry>,
+    pub suspended_decisions: Vec<SuspendedDecisionRecord>,
     pub saved_project_canvas: Option<TaskCanvasState>,
     pub first_inflow_row_id: Option<String>,
     pub last_batch_hash: Option<String>,
@@ -327,6 +329,30 @@ pub enum Command {
         card_id: String,
         reason: String,
     },
+    VerifyPrincipalIdentity {
+        principal_id: String,
+        id_type: String,
+        id_number_raw: String,
+        basis: String,
+    },
+    RevokePrincipalIdentity {
+        principal_id: String,
+        reason: String,
+    },
+    LinkAccountToPrincipal {
+        account_id: String,
+        principal_id: String,
+        source_basis: String,
+    },
+    VerifyAccountIdentity {
+        account_id: String,
+        principal_id: String,
+        basis: String,
+    },
+    RevokeAccountIdentity {
+        account_id: String,
+        reason: String,
+    },
     ShowAll,
     RunCryptoSelfTest {
         out_path: PathBuf,
@@ -382,6 +408,10 @@ pub enum ResponseBody {
         owner_cards: String,
         reverse_order: bool,
         has_conflicts: bool,
+        message: String,
+    },
+    CatalogLoaded {
+        entries: Vec<LocalBatchCatalogEntry>,
         message: String,
     },
     DiagnosticText {
@@ -544,6 +574,12 @@ impl WorkerEngine {
         let account_cards = db
             .account_cards_in_project(&pid)
             .map_err(|e| e.to_string())?;
+        let identity_history = db
+            .identity_history_in_project(&pid)
+            .map_err(|e| e.to_string())?;
+        let suspended_decisions = db
+            .suspended_decisions_in_project(&pid)
+            .map_err(|e| e.to_string())?;
         let saved_project_canvas = db.load_canvas(&pid, "").map_err(|e| e.to_string())?;
         let row_count = rows.len();
         Ok(Snapshot {
@@ -564,6 +600,8 @@ impl WorkerEngine {
             principals,
             accounts,
             account_cards,
+            identity_history,
+            suspended_decisions,
             saved_project_canvas,
             first_inflow_row_id,
             last_batch_hash,
@@ -1079,10 +1117,18 @@ impl WorkerEngine {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
                     .collect();
+                let raw_filename = staged_map
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 let plan_owner_acct = staged_map.plan.owner_account.clone();
                 let plan_owner_name = staged_map.plan.owner_name.clone();
                 match inspect_standard_workbook(&std_wb) {
-                    ImportOutcome::Ready(batch) => {
+                    ImportOutcome::Ready(mut batch) => {
+                        if !raw_filename.is_empty() {
+                            batch.source_filename = raw_filename;
+                        }
                         let pid = self.active_project_id.clone();
                         let db = self.store.as_ref().ok_or("当前尚未打开任何工作库")?;
                         let dup = db
@@ -1494,38 +1540,32 @@ impl WorkerEngine {
                 let catalog = db
                     .list_referenceable_batches(&pid)
                     .map_err(|e| e.to_string())?;
-                let accts = db.accounts_in_project(&pid).map_err(|e| e.to_string())?;
-                let cards = db
-                    .account_cards_in_project(&pid)
-                    .map_err(|e| e.to_string())?;
-                let prins = db.principals_in_project(&pid).map_err(|e| e.to_string())?;
                 let mut s = format!(
-                    "【按需加载：项目清单与可引用历史批次最小目录（当前项目：{pid} · 人员 {} / 账户 {} / 卡 {}）】\n\
-                     （注：常规工作快照绝不装载其他项目批次，仅主动查看目录时读取最小索引字段）\n\n1. 本机项目：\n",
-                    prins.len(),
-                    accts.len(),
-                    cards.len(),
+                    "【可引用历史批次目录 · 当前项目：{pid}】\n\
+                     常规工作区不加载无关项目数据；以下目录按需读取最小索引。\n\n1. 本机项目：\n",
                 );
                 for p in &projects {
                     let mark = if p.id == pid { "▶ " } else { "  " };
                     let yr = p
                         .fiscal_year
                         .map(|y| format!("{y}年"))
-                        .unwrap_or_else(|| "不限年".into());
+                        .unwrap_or_else(|| "跨年".into());
                     s.push_str(&format!(
-                        "{mark}{}（{} · {yr}） 批次:{}  修订:{}  {}\n",
-                        p.id, p.name, p.batch_count, p.revision, p.description
+                        "{mark}{}（{yr}）· 批次 {} 批 · 修订 {}\n",
+                        p.name, p.batch_count, p.revision
                     ));
                 }
-                s.push_str("\n2. 本机可引用历史批次最小目录（跨年引用须填「唯一批次前缀|引用目的」先预检再确认）：\n");
+                s.push_str(
+                    "\n2. 本机历史批次（下一步：在左侧勾选待引入批次、填写引用目的，依次点击「预检选中引用」「确认引用」）：\n",
+                );
                 if catalog.is_empty() {
                     s.push_str("  （本机尚无已导入批次）\n");
                 }
                 for e in &catalog {
                     let tag = if e.already_in_target_project {
-                        "[已在本项目]"
+                        "[已在当前项目]"
                     } else {
-                        "[可引用]"
+                        "[可勾选引用]"
                     };
                     let period = if e.period_summary.is_empty() {
                         "未记录"
@@ -1533,15 +1573,17 @@ impl WorkerEngine {
                         e.period_summary.as_str()
                     };
                     s.push_str(&format!(
-                        "  - {} {tag}  本方:{}  期间:{period}  {}行  原属项目:{}  取得:{}\n",
-                        &e.batch_hash[..e.batch_hash.len().min(12)],
+                        "  - {tag} 本方：{} · {} 行 · 期间：{period} · 原属项目：{} · 取得日期：{}\n",
                         e.owner,
                         e.row_count,
                         e.origin_project_id,
-                        e.acquired_at
+                        e.acquired_at.get(..10).unwrap_or(&e.acquired_at)
                     ));
                 }
-                Ok(ResponseBody::DiagnosticText { message: s })
+                Ok(ResponseBody::CatalogLoaded {
+                    entries: catalog,
+                    message: s,
+                })
             })(),
             Command::PreviewReferenceBatch {
                 batch_query,
@@ -1673,25 +1715,41 @@ impl WorkerEngine {
                         expected_revision,
                     )
                     .map_err(|e| e.to_string())?;
-                let report_txt = db
-                    .format_personnel_report(&pid)
-                    .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
                 match hint {
-                    IdentityMatchHint::Created(p) => Ok(mk_updated(
-                        snapshot,
-                        format!(
-                            "已登记主体「{}」（{} · ID: {}，证件脱敏：{}）。\n\n{report_txt}",
-                            p.name, p.kind, p.id, p.id_number_masked
-                        ),
-                    )),
-                    IdentityMatchHint::MergedConfirmed(p) => Ok(mk_updated(
-                        snapshot,
-                        format!(
-                            "已人工确认归并至已有主体「{}」（{} · ID: {}，证件脱敏：{}）。\n\n{report_txt}",
-                            p.name, p.kind, p.id, p.id_number_masked
-                        ),
-                    )),
+                    IdentityMatchHint::Created(p) => {
+                        let kind_zh = if p.kind == "org" {
+                            "机构"
+                        } else {
+                            "自然人"
+                        };
+                        let id_zh = if p.id_number_masked.is_empty() {
+                            "未录证件（身份待核）".to_owned()
+                        } else {
+                            format!("{} {}（待核实）", p.id_type, p.id_number_masked)
+                        };
+                        Ok(mk_updated(
+                            snapshot,
+                            format!(
+                                "已登记{kind_zh}主体「{}」（{id_zh}）。\n下一步：核对证件底档后点击「人工核实身份」。",
+                                p.name
+                            ),
+                        ))
+                    }
+                    IdentityMatchHint::MergedConfirmed(p) => {
+                        let kind_zh = if p.kind == "org" {
+                            "机构"
+                        } else {
+                            "自然人"
+                        };
+                        Ok(mk_updated(
+                            snapshot,
+                            format!(
+                                "已人工确认归并至已有{kind_zh}主体「{}」（证件脱敏：{}）。",
+                                p.name, p.id_number_masked
+                            ),
+                        ))
+                    }
                     IdentityMatchHint::SameIdNumberRequiresConfirm {
                         existing, prompt, ..
                     } => {
@@ -1710,8 +1768,8 @@ impl WorkerEngine {
                         Ok(ResponseBody::Updated {
                             snapshot,
                             message: format!(
-                                "{prompt}\n\n请核对后点击「确认归并」归入已有主体 {}，或点击「拒绝归并」放弃。\n\n{report_txt}",
-                                existing.id
+                                "{prompt}\n下一步：核对后点击「确认同证归并」归入已有主体「{}」，或点击「拒绝归并」放弃。",
+                                existing.name
                             ),
                             review_mode: false,
                             task_events: None,
@@ -1722,7 +1780,7 @@ impl WorkerEngine {
                         })
                     }
                     IdentityMatchHint::CreatedWithSameNameWarning { warning, .. } => {
-                        Ok(mk_updated(snapshot, format!("{warning}\n\n{report_txt}")))
+                        Ok(mk_updated(snapshot, warning))
                     }
                 }
             })(),
@@ -1732,7 +1790,7 @@ impl WorkerEngine {
                 self.check_context(exp_db, expected_revision)?;
                 let Some(staged) = self.staged_principal_merge.take() else {
                     return Err(
-                        "当前没有待确认的同证件归并会话，请先点击「登记人」触发同证件比对".into(),
+                        "当前没有待确认的同证件归并会话，请先点击「登记主体」触发同证件比对".into(),
                     );
                 };
                 if staged.db_id != self.db_id
@@ -1756,18 +1814,22 @@ impl WorkerEngine {
                         expected_revision,
                     )
                     .map_err(|e| e.to_string())?;
-                let report_txt = db
-                    .format_personnel_report(&pid)
-                    .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
                 match hint {
-                    IdentityMatchHint::MergedConfirmed(p) => Ok(mk_updated(
-                        snapshot,
-                        format!(
-                            "已人工确认归并至已有主体「{}」（{} · ID: {}，证件脱敏：{}，未新建重复主体）。\n\n{report_txt}",
-                            p.name, p.kind, p.id, p.id_number_masked
-                        ),
-                    )),
+                    IdentityMatchHint::MergedConfirmed(p) => {
+                        let kind_zh = if p.kind == "org" {
+                            "机构"
+                        } else {
+                            "自然人"
+                        };
+                        Ok(mk_updated(
+                            snapshot,
+                            format!(
+                                "已人工确认归并至已有{kind_zh}主体「{}」（证件脱敏：{}，未新建重复主体）。",
+                                p.name, p.id_number_masked
+                            ),
+                        ))
+                    }
                     _ => Err("确认归并未能匹配到原主体，已中止以防误建新主体".into()),
                 }
             })(),
@@ -1804,15 +1866,23 @@ impl WorkerEngine {
                         expected_revision,
                     )
                     .map_err(|e| e.to_string())?;
-                let report_txt = db
-                    .format_personnel_report(&pid)
-                    .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
+                let bank_zh = if acct.bank_name.is_empty() {
+                    "未填开户行"
+                } else {
+                    acct.bank_name.as_str()
+                };
+                let master_zh = acct
+                    .master_account
+                    .as_deref()
+                    .filter(|m| !m.is_empty())
+                    .map(|m| format!("，主账号 {m}"))
+                    .unwrap_or_else(|| "（主账号待补）".into());
                 Ok(mk_updated(
                     snapshot,
                     format!(
-                        "已登记账户 {}（{} · 账簿={} · 主账号={:?}）。\n\n{report_txt}",
-                        acct.id, acct.bank_name, acct.ledger_key, acct.master_account
+                        "已登记账户：{bank_zh} · {}{master_zh}。\n下一步：选中对应已核主体后点击「核实账户归属」。",
+                        acct.ledger_key
                     ),
                 ))
             })(),
@@ -1823,14 +1893,11 @@ impl WorkerEngine {
                     let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
                     db.unlink_account_from_principal(&pid, &account_id, &reason, expected_revision)
                         .map_err(|e| e.to_string())?;
-                    let report_txt = db
-                        .format_personnel_report(&pid)
-                        .map_err(|e| e.to_string())?;
                     let snapshot = self.snapshot()?;
                     Ok(mk_updated(
                         snapshot,
                         format!(
-                            "已撤销账户 {account_id} 的人员/机构归属（原因：{}，obs 原行零修改）。\n\n{report_txt}",
+                            "已解除该账户的人员/机构关联（原因：{}，原始流水未改动）。",
                             if reason.trim().is_empty() {
                                 "人工撤销"
                             } else {
@@ -1861,15 +1928,13 @@ impl WorkerEngine {
                         expected_revision,
                     )
                     .map_err(|e| e.to_string())?;
-                let report_txt = db
-                    .format_personnel_report(&pid)
-                    .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
                 Ok(mk_updated(
                     snapshot,
                     format!(
-                        "已为账户 {} 补全主账号 {:?}（原卡账簿 {} 保留且 obs 原行零篡改）。\n\n{report_txt}",
-                        acct.id, acct.master_account, acct.ledger_key
+                        "已为账簿 {} 补全主账号 {}（原流水记录未修改）。",
+                        acct.ledger_key,
+                        acct.master_account.as_deref().unwrap_or("")
                     ),
                 ))
             })(),
@@ -1894,15 +1959,12 @@ impl WorkerEngine {
                         expected_revision,
                     )
                     .map_err(|e| e.to_string())?;
-                let report_txt = db
-                    .format_personnel_report(&pid)
-                    .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
                 Ok(mk_updated(
                     snapshot,
                     format!(
-                        "已登记待确认卡绑定 {}（卡号 {}，须人工确认后才参与跨卡镜像召回）。\n\n{report_txt}",
-                        card.id, card.card_no
+                        "已登记待确认卡号 {}。\n下一步：选中该卡后点击「确认选中卡」，确认后才参与跨卡镜像召回。",
+                        card.card_no
                     ),
                 ))
             })(),
@@ -1912,13 +1974,10 @@ impl WorkerEngine {
                 let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
                 db.confirm_card(&pid, &card_id, expected_revision)
                     .map_err(|e| e.to_string())?;
-                let report_txt = db
-                    .format_personnel_report(&pid)
-                    .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
                 Ok(mk_updated(
                     snapshot,
-                    format!("已人工确认卡-账归属 {card_id}（跨卡候选召回已启用，仍须人工复核镜像）。\n\n{report_txt}"),
+                    "已人工确认该卡-账归属（跨卡候选召回已启用，仍须人工复核镜像）。".into(),
                 ))
             })(),
             Command::RevokeCard { card_id, reason } => (|| -> Result<ResponseBody, String> {
@@ -1927,15 +1986,130 @@ impl WorkerEngine {
                 let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
                 db.revoke_card(&pid, &card_id, &reason, expected_revision)
                     .map_err(|e| e.to_string())?;
-                let report_txt = db
-                    .format_personnel_report(&pid)
+                let snapshot = self.snapshot()?;
+                Ok(mk_updated(
+                    snapshot,
+                    "已撤销该卡-账归属（跨卡候选召回已停用，受影响判断已挂起复核，原始流水未改动）。".into(),
+                ))
+            })(),
+            Command::VerifyPrincipalIdentity {
+                principal_id,
+                id_type,
+                id_number_raw,
+                basis,
+            } => (|| -> Result<ResponseBody, String> {
+                self.check_context(exp_db, expected_revision)?;
+                let pid = self.active_project_id.clone();
+                let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
+                let raw_opt = if id_number_raw.trim().is_empty() {
+                    None
+                } else {
+                    Some(id_number_raw.as_str())
+                };
+                let p = db
+                    .verify_principal_identity(
+                        &pid,
+                        &principal_id,
+                        &id_type,
+                        raw_opt,
+                        &basis,
+                        expected_revision,
+                    )
                     .map_err(|e| e.to_string())?;
                 let snapshot = self.snapshot()?;
                 Ok(mk_updated(
                     snapshot,
-                    format!("已撤销卡-账归属 {card_id}（跨卡候选召回已停用，原行观察未改）。\n\n{report_txt}"),
+                    format!(
+                        "已完成主体「{}」身份核实（{} {} · 依据：{}）。\n下一步：选中名下账户点击「核实账户归属」。",
+                        p.name, p.id_type, p.id_number_masked, p.identity_basis
+                    ),
                 ))
             })(),
+            Command::RevokePrincipalIdentity {
+                principal_id,
+                reason,
+            } => (|| -> Result<ResponseBody, String> {
+                self.check_context(exp_db, expected_revision)?;
+                let pid = self.active_project_id.clone();
+                let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
+                let suspended = db
+                    .revoke_principal_identity(&pid, &principal_id, &reason, expected_revision)
+                    .map_err(|e| e.to_string())?;
+                let snapshot = self.snapshot()?;
+                Ok(mk_updated(
+                    snapshot,
+                    format!(
+                        "已撤销该主体身份核实（理由：{}，名下账户恢复分列，挂起 {suspended} 条相关判断，原始流水未改动）。",
+                        reason.trim()
+                    ),
+                ))
+            })(),
+            Command::LinkAccountToPrincipal {
+                account_id,
+                principal_id,
+                source_basis,
+            } => (|| -> Result<ResponseBody, String> {
+                self.check_context(exp_db, expected_revision)?;
+                let pid = self.active_project_id.clone();
+                let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
+                db.link_account_to_principal(
+                    &pid,
+                    &account_id,
+                    &principal_id,
+                    &source_basis,
+                    expected_revision,
+                )
+                .map_err(|e| e.to_string())?;
+                let snapshot = self.snapshot()?;
+                Ok(mk_updated(
+                    snapshot,
+                    "已将账户关联至选中主体（仅关联不自动视为已核实）。\n下一步：核对证件与开户依据后点击「核实账户归属」。".into(),
+                ))
+            })(),
+            Command::VerifyAccountIdentity {
+                account_id,
+                principal_id,
+                basis,
+            } => (|| -> Result<ResponseBody, String> {
+                self.check_context(exp_db, expected_revision)?;
+                let pid = self.active_project_id.clone();
+                let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
+                let acct = db
+                    .verify_account_identity(
+                        &pid,
+                        &account_id,
+                        &principal_id,
+                        &basis,
+                        expected_revision,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let snapshot = self.snapshot()?;
+                Ok(mk_updated(
+                    snapshot,
+                    format!(
+                        "已完成账户 {} 归属核实（依据：{}）。\n下一步：返回分析工作台可切换「按主体折叠」查看合并视图，原始流水保持不变。",
+                        acct.ledger_key, acct.identity_basis
+                    ),
+                ))
+            })(),
+            Command::RevokeAccountIdentity { account_id, reason } => {
+                (|| -> Result<ResponseBody, String> {
+                    self.check_context(exp_db, expected_revision)?;
+                    let pid = self.active_project_id.clone();
+                    let db = self.store.as_mut().ok_or("当前尚未打开任何工作库")?;
+                    let suspended = db
+                        .revoke_account_identity(&pid, &account_id, &reason, expected_revision)
+                        .map_err(|e| e.to_string())?;
+                    let snapshot = self.snapshot()?;
+                    Ok(mk_updated(
+                        snapshot,
+                        format!(
+                            "已撤销该账户归属核实（理由：{}，已恢复账户分列，挂起 {suspended} 条判断，原始流水未改动）。",
+                            reason.trim()
+                        ),
+                    ))
+                })()
+            }
             Command::ShowAll => (|| -> Result<ResponseBody, String> {
                 self.check_context(exp_db, expected_revision)?;
                 self.staged = None;
@@ -3601,10 +3775,15 @@ mod tests {
         .result
         .unwrap();
         let cat = call(&handle, &rx, &mut guard, Command::ListReferenceCatalog);
-        let ResponseBody::DiagnosticText { message: cat_msg } = cat.result.unwrap() else {
-            panic!("expected catalog text");
+        let ResponseBody::CatalogLoaded {
+            entries: cat_entries,
+            message: cat_msg,
+        } = cat.result.unwrap()
+        else {
+            panic!("expected catalog loaded");
         };
-        assert!(cat_msg.contains(&hash_raw1[..12]), "{cat_msg}");
+        assert!(cat_entries.iter().any(|e| e.batch_hash == hash_raw1));
+        assert!(cat_msg.contains("可勾选引用"), "{cat_msg}");
 
         // 空前缀拒绝
         let empty_ref = call(

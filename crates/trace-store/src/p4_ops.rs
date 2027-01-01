@@ -6,9 +6,10 @@
 //! - 任务固定范围/锚点/规则版本、历史运行快照与真实差异计算、单任务画布状态持久化。
 
 use crate::p4_types::{
-    AccountCardRecord, AccountRecord, BatchImpactPreview, IdentityMatchHint, ImportIdentityCheck,
-    LocalBatchCatalogEntry, PrincipalAggregate, PrincipalRecord, ProjectBatchRef, ProjectRecord,
-    TaskCanvasState, TaskImpactReport, TaskRecord, TaskRunRecord, TaskRunResult,
+    AccountCardRecord, AccountRecord, BatchImpactPreview, IdentityHistoryEntry, IdentityMatchHint,
+    ImportIdentityCheck, LocalBatchCatalogEntry, PrincipalAggregate, PrincipalRecord,
+    ProjectBatchRef, ProjectRecord, SuspendedDecisionRecord, TaskCanvasState, TaskImpactReport,
+    TaskRecord, TaskRunRecord, TaskRunResult,
 };
 use crate::schema::{
     decode_pinned_coords_json, decode_string_list_json, encode_pinned_coords_json,
@@ -23,8 +24,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use trace_core::{
     compute_run_diff, forward_with_identity, mask_id_number, named, parse_valid_iso_date,
-    resolve_events_with_identity, CardFilter, Event, IdentityContext, MatchConfig, Row,
-    RunEventSnapshot, RunSnapshot,
+    resolve_events_with_identity, validate_complete_id_number, CardFilter, Event, IdentityContext,
+    MatchConfig, Row, RunEventSnapshot, RunSnapshot,
 };
 
 pub(crate) fn ensure_project_exists(conn: &Connection, project_id: &str) -> Res<()> {
@@ -233,6 +234,116 @@ pub(crate) fn compute_known_and_missing_accounts(
         }
     }
     (known.into_iter().collect(), missing.into_iter().collect())
+}
+
+fn append_identity_history(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    revision: i64,
+    target_kind: &str,
+    target_id: &str,
+    action: &str,
+    basis: &str,
+    detail: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO identity_history(
+            project_id,revision,target_kind,target_id,action,basis,detail,created_at
+         ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            project_id,
+            revision,
+            target_kind,
+            target_id,
+            action,
+            basis.trim(),
+            detail.trim(),
+            now_utc_string()
+        ],
+    )?;
+    Ok(())
+}
+
+/// 当身份核实或卡-账归属被撤销时，挂起本项目内涉及对应账户/卡号的跨端/异号人工复核决定（保留原行与挂起原因，禁止静默沿用）。
+fn suspend_decisions_touching_keys(
+    tx: &Transaction<'_>,
+    project_id: &str,
+    keys: &BTreeSet<String>,
+    suspend_reason: &str,
+) -> rusqlite::Result<usize> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let active_decs: Vec<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+    )> = {
+        let mut q = tx.prepare(
+            "SELECT d.a, d.b,
+                    oa.owner, oa.src, oa.dst, oa.self_card,
+                    ob.owner, ob.src, ob.dst, ob.self_card
+             FROM review_decisions d
+             INNER JOIN obs oa ON oa.id = d.a
+             INNER JOIN obs ob ON ob.id = d.b
+             WHERE d.project_id = ?1 AND d.status = 'active'",
+        )?;
+        let rows = q.query_map([project_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                format!(
+                    "{}\n{}\n{}\n{}",
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?
+                ),
+                format!(
+                    "{}\n{}\n{}\n{}",
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?
+                ),
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut suspended = 0usize;
+    for (a, b, a_fields, b_fields, a_src, a_dst, b_src, b_dst) in active_decs {
+        let touches = a_fields
+            .lines()
+            .chain(b_fields.lines())
+            .any(|v| !v.is_empty() && keys.contains(v));
+        // 若两观察原本端点不同（跨卡/主号依赖身份映射）或直接涉及被撤销归属的账户，挂起该判断供复核
+        let endpoint_diff = a_src != b_src || a_dst != b_dst;
+        if touches && endpoint_diff {
+            tx.execute(
+                "UPDATE review_decisions
+                 SET status = 'suspended', suspended_reason = ?1
+                 WHERE project_id = ?2 AND a = ?3 AND b = ?4",
+                params![suspend_reason, project_id, a, b],
+            )?;
+            if project_id == DEFAULT_PROJECT_ID {
+                tx.execute(
+                    "DELETE FROM pairs WHERE (a=?1 AND b=?2) OR (a=?2 AND b=?1)",
+                    params![a, b],
+                )?;
+            }
+            suspended += 1;
+        }
+    }
+    Ok(suspended)
 }
 
 fn validate_optional_date(raw: &str, label: &str) -> Res<String> {
@@ -1109,6 +1220,10 @@ impl Store {
             other => return Err(format!("不支持的主体类型：{other}（应为 person 或 org）").into()),
         };
         let raw_id = id_number_raw.trim();
+        let id_type_clean = id_type.trim();
+        if !raw_id.is_empty() {
+            validate_complete_id_number(kind_norm, id_type_clean, raw_id)?;
+        }
         let masked_id = mask_id_number(raw_id);
 
         let tx = self
@@ -1132,7 +1247,9 @@ impl Store {
                 .query_row(
                     "SELECT id, project_id, name, kind, id_type, id_number_masked,
                             CASE WHEN id_number_raw != '' THEN 1 ELSE 0 END,
-                            phone_masked, notes, created_at
+                            phone_masked, notes,
+                            identity_status, identity_basis, identity_verified_at,
+                            identity_revoked_at, identity_revoke_reason, created_at
                      FROM principals
                      WHERE project_id = ?1 AND id_number_raw = ?2
                      LIMIT 1",
@@ -1148,13 +1265,35 @@ impl Store {
                             has_id_number: r.get::<_, i64>(6)? != 0,
                             phone_masked: r.get(7)?,
                             notes: r.get(8)?,
-                            created_at: r.get(9)?,
+                            identity_status: r.get(9)?,
+                            identity_basis: r.get(10)?,
+                            identity_verified_at: r.get(11)?,
+                            identity_revoked_at: r.get(12)?,
+                            identity_revoke_reason: r.get(13)?,
+                            created_at: r.get(14)?,
                         })
                     },
                 )
                 .optional()?;
 
             if let Some(ex) = existing {
+                if ex.kind != kind_norm {
+                    return Err(format!(
+                        "主体类别冲突：同证件号已登记主体「{}」为 {}，与本次 {} 冲突，禁止归并",
+                        ex.name, ex.kind, kind_norm
+                    )
+                    .into());
+                }
+                if !ex.id_type.trim().is_empty()
+                    && !id_type_clean.is_empty()
+                    && ex.id_type.trim() != id_type_clean
+                {
+                    return Err(format!(
+                        "证件类型冲突：同证件号已登记为「{}」，与本次「{}」冲突，禁止归并",
+                        ex.id_type, id_type_clean
+                    )
+                    .into());
+                }
                 if confirm_merge_principal_id != Some(ex.id.as_str()) {
                     let prompt = format!(
                         "检测到同证件号（{} {}）已登记人员「{}」（ID: {}），请人工确认是否归入该已有人员，绝不静默合并。",
@@ -1250,6 +1389,11 @@ impl Store {
             has_id_number: !raw_id.is_empty(),
             phone_masked: phone_masked.trim().to_owned(),
             notes: notes.trim().to_owned(),
+            identity_status: "unverified".into(),
+            identity_basis: String::new(),
+            identity_verified_at: String::new(),
+            identity_revoked_at: String::new(),
+            identity_revoke_reason: String::new(),
             created_at: now,
         };
 
@@ -1312,15 +1456,26 @@ impl Store {
             }
         }
 
-        let existing_id: Option<String> = tx
+        let existing_acct: Option<(String, Option<String>, String)> = tx
             .query_row(
-                "SELECT id FROM accounts WHERE project_id = ?1 AND ledger_key = ?2",
+                "SELECT id, principal_id, identity_status FROM accounts WHERE project_id = ?1 AND ledger_key = ?2",
                 params![project_id, ledger_key],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         let now = now_utc_string();
-        let acct_id = if let Some(eid) = existing_id {
+        let acct_id = if let Some((eid, cur_pid, cur_id_status)) = existing_acct {
+            if cur_id_status == "verified" {
+                if let Some(ref target_pid) = prin_opt {
+                    if cur_pid.as_deref() != Some(target_pid.as_str()) {
+                        return Err(format!(
+                            "该账户已核实归属其他主体（{}），禁止直接换绑绕过撤销流程，请先撤销原账户归属",
+                            cur_pid.as_deref().unwrap_or("")
+                        )
+                        .into());
+                    }
+                }
+            }
             tx.execute(
                 "UPDATE accounts
                  SET principal_id = COALESCE(?1, principal_id),
@@ -1386,51 +1541,78 @@ impl Store {
     ) -> Res<ImportIdentityCheck> {
         ensure_project_exists(&self.0, project_id)?;
         if let Some(raw_id) = id_number_raw.map(str::trim).filter(|s| !s.is_empty()) {
-            let existing: Option<PrincipalRecord> = self
-                .0
-                .query_row(
-                    "SELECT id, project_id, name, kind, id_type, id_number_masked,
-                            CASE WHEN id_number_raw != '' THEN 1 ELSE 0 END,
-                            phone_masked, notes, created_at
-                     FROM principals
-                     WHERE project_id = ?1 AND id_number_raw = ?2
-                     LIMIT 1",
-                    params![project_id, raw_id],
-                    |r| {
-                        Ok(PrincipalRecord {
-                            id: r.get(0)?,
-                            project_id: r.get(1)?,
-                            name: r.get(2)?,
-                            kind: r.get(3)?,
-                            id_type: r.get(4)?,
-                            id_number_masked: r.get(5)?,
-                            has_id_number: r.get::<_, i64>(6)? != 0,
-                            phone_masked: r.get(7)?,
-                            notes: r.get(8)?,
-                            created_at: r.get(9)?,
-                        })
-                    },
-                )
-                .optional()?;
-            if let Some(ex) = existing {
-                let masked = mask_id_number(raw_id);
-                let idt = if id_type.trim().is_empty() {
-                    ex.id_type.clone()
-                } else {
-                    id_type.trim().to_owned()
-                };
-                let prompt = format!(
-                    "【开户页同证件强提示】原表开户页证件号（{idt} {masked}）与当前项目已有主体「{}」（ID: {}）一致。\n\
-                     请由人工显式选择「确认写入并归入已有主体」或「确认写入(拒绝归并)」，系统绝不自动合并！",
-                    ex.name, ex.id
-                );
-                return Ok(ImportIdentityCheck::SameIdNumberMatch {
-                    existing: ex,
-                    incoming_name: owner_name.trim().to_owned(),
-                    id_type: idt,
-                    id_number_masked: masked,
-                    prompt,
-                });
+            // 掩码或明显残缺证件号严禁用于同证匹配提示
+            if validate_complete_id_number("", id_type.trim(), raw_id).is_ok() {
+                let existing: Option<PrincipalRecord> = self
+                    .0
+                    .query_row(
+                        "SELECT id, project_id, name, kind, id_type, id_number_masked,
+                                CASE WHEN id_number_raw != '' THEN 1 ELSE 0 END,
+                                phone_masked, notes,
+                                identity_status, identity_basis, identity_verified_at,
+                                identity_revoked_at, identity_revoke_reason, created_at
+                         FROM principals
+                         WHERE project_id = ?1 AND id_number_raw = ?2
+                         LIMIT 1",
+                        params![project_id, raw_id],
+                        |r| {
+                            Ok(PrincipalRecord {
+                                id: r.get(0)?,
+                                project_id: r.get(1)?,
+                                name: r.get(2)?,
+                                kind: r.get(3)?,
+                                id_type: r.get(4)?,
+                                id_number_masked: r.get(5)?,
+                                has_id_number: r.get::<_, i64>(6)? != 0,
+                                phone_masked: r.get(7)?,
+                                notes: r.get(8)?,
+                                identity_status: r.get(9)?,
+                                identity_basis: r.get(10)?,
+                                identity_verified_at: r.get(11)?,
+                                identity_revoked_at: r.get(12)?,
+                                identity_revoke_reason: r.get(13)?,
+                                created_at: r.get(14)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                if let Some(ex) = existing {
+                    let inc_idt = id_type.trim();
+                    let ex_idt = ex.id_type.trim();
+                    let id_type_conflict =
+                        !inc_idt.is_empty() && !ex_idt.is_empty() && inc_idt != ex_idt;
+                    let kind_conflict = validate_complete_id_number(
+                        &ex.kind,
+                        if inc_idt.is_empty() { ex_idt } else { inc_idt },
+                        raw_id,
+                    )
+                    .is_err();
+                    if id_type_conflict || kind_conflict {
+                        return Err(format!(
+                            "开户页证件类型或主体类别与已有主体「{}」（{} · {}）冲突，禁止归并",
+                            ex.name, ex.kind, ex.id_type
+                        )
+                        .into());
+                    }
+                    let masked = mask_id_number(raw_id);
+                    let idt = if inc_idt.is_empty() {
+                        ex.id_type.clone()
+                    } else {
+                        inc_idt.to_owned()
+                    };
+                    let prompt = format!(
+                        "【开户页同证件强提示】原表开户页证件号（{idt} {masked}）与当前项目已有主体「{}」（ID: {}）一致。\n\
+                         请由人工显式选择「确认写入并归入已有主体」或「确认写入(拒绝归并)」，系统绝不自动合并！",
+                        ex.name, ex.id
+                    );
+                    return Ok(ImportIdentityCheck::SameIdNumberMatch {
+                        existing: ex,
+                        incoming_name: owner_name.trim().to_owned(),
+                        id_type: idt,
+                        id_number_masked: masked,
+                        prompt,
+                    });
+                }
             }
         }
         let name = owner_name.trim();
@@ -1478,7 +1660,22 @@ impl Store {
         if p_ok == 0 {
             return Err(format!("人员「{principal_id}」不存在于项目「{project_id}」中").into());
         }
-        let changed = tx.execute(
+        let (cur_pid, cur_id_status): (Option<String>, String) = tx
+            .query_row(
+                "SELECT principal_id, identity_status FROM accounts WHERE project_id = ?1 AND id = ?2",
+                params![project_id, account_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| format!("账户「{account_id}」不存在于项目「{project_id}」中"))?;
+        if cur_id_status == "verified" && cur_pid.as_deref() != Some(principal_id) {
+            return Err(format!(
+                "账户「{account_id}」已核实归属主体「{}」，禁止直接换绑至另一主体绕过撤销流程，请先撤销原账户归属",
+                cur_pid.as_deref().unwrap_or("")
+            )
+            .into());
+        }
+        tx.execute(
             "UPDATE accounts
              SET principal_id = ?1,
                  confirmed = 1,
@@ -1486,9 +1683,6 @@ impl Store {
              WHERE project_id = ?3 AND id = ?4",
             params![principal_id, source_basis.trim(), project_id, account_id],
         )?;
-        if changed != 1 {
-            return Err(format!("账户「{account_id}」不存在于项目「{project_id}」中").into());
-        }
         clear_project_cache(&tx, project_id)?;
         bump_revision_checked(&tx, expected_rev)?;
         bump_project_revision(&tx, project_id)?;
@@ -1530,8 +1724,25 @@ impl Store {
             return Err(format!("账户「{account_id}」当前未关联任何人员/机构，无需撤销").into());
         };
         tx.execute(
-            "UPDATE accounts SET principal_id = NULL WHERE project_id = ?1 AND id = ?2",
-            params![project_id, account_id],
+            "UPDATE accounts
+             SET principal_id = NULL,
+                 identity_status = CASE WHEN identity_status = 'verified' THEN 'revoked' ELSE identity_status END,
+                 identity_revoked_at = CASE WHEN identity_status = 'verified' THEN ?3 ELSE identity_revoked_at END,
+                 identity_revoke_reason = CASE WHEN identity_status = 'verified' THEN ?4 ELSE identity_revoke_reason END
+             WHERE project_id = ?1 AND id = ?2",
+            params![project_id, account_id, now_utc_string(), reason.trim()],
+        )?;
+        let new_rev = bump_revision_checked(&tx, expected_rev)?;
+        bump_project_revision(&tx, project_id)?;
+        append_identity_history(
+            &tx,
+            project_id,
+            new_rev,
+            "account",
+            account_id,
+            "unlink_account",
+            reason,
+            &format!("解除与主体 {old_pid} 的关联"),
         )?;
         clear_project_cache(&tx, project_id)?;
         mark_project_tasks_needs_refresh(
@@ -1540,8 +1751,6 @@ impl Store {
             None,
             "已撤销人员-账户归属关系，主体聚合视图已更新",
         )?;
-        let new_rev = bump_revision_checked(&tx, expected_rev)?;
-        bump_project_revision(&tx, project_id)?;
         tx.execute(
             "INSERT INTO review_history(project_id,revision,action,a,b,kind,reason,created_at)
              VALUES(?1,?2,'unlink_principal_account',?3,?4,'identity',?5,?6)",
@@ -1556,6 +1765,474 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// P4.6 独立身份核实（人员/机构）：
+    /// - 必须在加密库内核对完整证件类型与完整证件号及来源依据；
+    /// - 缺证件号或无依据拒绝核实；若与同项目另一主体证件号冲突，严格拦截禁止归并；
+    /// - 若本主体已有不同证件号，严禁静默覆盖（证件冲突拦截）；
+    /// - 写入 `identity_history` 审计留痕，原始流水零篡改。
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_principal_identity(
+        &mut self,
+        project_id: &str,
+        principal_id: &str,
+        id_type: &str,
+        id_number_raw: Option<&str>,
+        basis: &str,
+        expected_rev: Option<i64>,
+    ) -> Res<PrincipalRecord> {
+        let basis = basis.trim();
+        if basis.is_empty() {
+            return Err("人工核实主体身份必须填写核实来源依据（如开户资料/证件底档）".into());
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_project_exists(&tx, project_id)?;
+        let (existing_id_type, existing_id_raw, pname, pkind): (String, String, String, String) = tx
+            .query_row(
+                "SELECT id_type, id_number_raw, name, kind FROM principals WHERE project_id = ?1 AND id = ?2",
+                params![project_id, principal_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| format!("主体「{principal_id}」不存在于项目「{project_id}」中"))?;
+
+        let supplied_type = id_type.trim();
+        if !existing_id_type.trim().is_empty()
+            && !supplied_type.is_empty()
+            && existing_id_type.trim() != supplied_type
+        {
+            return Err(format!(
+                "证件类型冲突：该主体已登记证件类型为「{}」，与待核「{}」不一致，禁止静默覆盖",
+                existing_id_type, supplied_type
+            )
+            .into());
+        }
+
+        let supplied_raw = id_number_raw.map(str::trim).filter(|s| !s.is_empty());
+        let final_raw = match (existing_id_raw.trim().is_empty(), supplied_raw) {
+            (false, Some(new_raw)) if new_raw != existing_id_raw.trim() => {
+                return Err(
+                    "证件号冲突：待核证件号与该主体已登记证件号不一致，禁止静默覆盖或归并".into(),
+                );
+            }
+            (false, _) => existing_id_raw.trim().to_owned(),
+            (true, Some(new_raw)) => new_raw.to_owned(),
+            (true, None) => {
+                return Err(
+                    "缺少完整证件号：仅凭流水或姓名无法完成主体身份核实，请先补录完整证件号".into(),
+                );
+            }
+        };
+        let final_type = if !supplied_type.is_empty() {
+            supplied_type.to_owned()
+        } else if !existing_id_type.trim().is_empty() {
+            existing_id_type.trim().to_owned()
+        } else {
+            return Err("请填写证件类型（如身份证/统一社会信用代码）".into());
+        };
+
+        // 严格拒绝掩码/残缺证件号及主体类别与证件类型冲突
+        validate_complete_id_number(&pkind, &final_type, &final_raw)?;
+
+        // 同项目不同主体证件号冲突校验
+        let conflict: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, name FROM principals WHERE project_id = ?1 AND id_number_raw = ?2 AND id != ?3 LIMIT 1",
+                params![project_id, final_raw, principal_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((cid, cname)) = conflict {
+            return Err(format!(
+                "证件号冲突：本项目已有另一主体「{cname}」({cid})登记相同证件号，禁止重复建档或自动归并"
+            )
+            .into());
+        }
+
+        let masked = mask_id_number(&final_raw);
+        let now = now_utc_string();
+        tx.execute(
+            "UPDATE principals
+             SET id_type = ?1,
+                 id_number_raw = ?2,
+                 id_number_masked = ?3,
+                 identity_status = 'verified',
+                 identity_basis = ?4,
+                 identity_verified_at = ?5,
+                 identity_revoked_at = '',
+                 identity_revoke_reason = ''
+             WHERE project_id = ?6 AND id = ?7",
+            params![
+                final_type,
+                final_raw,
+                masked,
+                basis,
+                now,
+                project_id,
+                principal_id
+            ],
+        )?;
+        let new_rev = bump_revision_checked(&tx, expected_rev)?;
+        bump_project_revision(&tx, project_id)?;
+        clear_project_cache(&tx, project_id)?;
+        append_identity_history(
+            &tx,
+            project_id,
+            new_rev,
+            "principal",
+            principal_id,
+            "verify_principal",
+            basis,
+            &format!("已核实主体「{pname}」（{final_type} {masked}）"),
+        )?;
+        mark_project_tasks_needs_refresh(
+            &tx,
+            project_id,
+            None,
+            &format!("主体「{pname}」已完成身份核实，请重算受影响视图与任务"),
+        )?;
+        tx.commit()?;
+
+        self.principals_in_project(project_id)?
+            .into_iter()
+            .find(|p| p.id == principal_id)
+            .ok_or_else(|| "读取刚核实的主体失败".into())
+    }
+
+    /// P4.6 撤销主体身份核实：
+    /// - 立即将主体及名下已核账户转为 `revoked`，禁止继续按主体折叠；
+    /// - 挂起依赖该主体跨卡归属的人工判断（`status = 'suspended'`）并记录理由与留痕；
+    /// - 原始观察行 `obs` 丝毫不变。
+    pub fn revoke_principal_identity(
+        &mut self,
+        project_id: &str,
+        principal_id: &str,
+        reason: &str,
+        expected_rev: Option<i64>,
+    ) -> Res<usize> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err("撤销主体身份核实必须填写撤销理由".into());
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_project_exists(&tx, project_id)?;
+        let pname: String = tx
+            .query_row(
+                "SELECT name FROM principals WHERE project_id = ?1 AND id = ?2",
+                params![project_id, principal_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| format!("主体「{principal_id}」不存在于项目「{project_id}」中"))?;
+
+        let now = now_utc_string();
+        tx.execute(
+            "UPDATE principals
+             SET identity_status = 'revoked',
+                 identity_revoked_at = ?1,
+                 identity_revoke_reason = ?2
+             WHERE project_id = ?3 AND id = ?4",
+            params![now, reason, project_id, principal_id],
+        )?;
+
+        let mut affected_keys = BTreeSet::new();
+        {
+            let mut q = tx.prepare(
+                "SELECT id, ledger_key, master_account FROM accounts
+                 WHERE project_id = ?1 AND principal_id = ?2",
+            )?;
+            let accts: Vec<(String, String, Option<String>)> = q
+                .query_map(params![project_id, principal_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (aid, lk, ma) in accts {
+                affected_keys.insert(lk);
+                if let Some(m) = ma {
+                    affected_keys.insert(m);
+                }
+                let mut qc = tx.prepare(
+                    "SELECT card_no FROM account_cards WHERE project_id = ?1 AND account_id = ?2",
+                )?;
+                for cn in qc
+                    .query_map(params![project_id, aid], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                {
+                    affected_keys.insert(cn);
+                }
+            }
+        }
+
+        tx.execute(
+            "UPDATE accounts
+             SET identity_status = 'revoked',
+                 identity_revoked_at = ?1,
+                 identity_revoke_reason = ?2
+             WHERE project_id = ?3 AND principal_id = ?4",
+            params![
+                now,
+                format!("持有人身份已撤销：{reason}"),
+                project_id,
+                principal_id
+            ],
+        )?;
+
+        let suspended = suspend_decisions_touching_keys(
+            &tx,
+            project_id,
+            &affected_keys,
+            &format!("主体「{pname}」身份核实已撤销（{reason}），相关判断已挂起复核"),
+        )?;
+        let new_rev = bump_revision_checked(&tx, expected_rev)?;
+        bump_project_revision(&tx, project_id)?;
+        clear_project_cache(&tx, project_id)?;
+        append_identity_history(
+            &tx,
+            project_id,
+            new_rev,
+            "principal",
+            principal_id,
+            "revoke_principal",
+            reason,
+            &format!("已撤销主体「{pname}」身份核实，挂起 {suspended} 条相关判断"),
+        )?;
+        mark_project_tasks_needs_refresh(
+            &tx,
+            project_id,
+            None,
+            &format!("已撤销主体「{pname}」身份核实，请复核相关任务与挂起判断"),
+        )?;
+        tx.commit()?;
+        Ok(suspended)
+    }
+
+    /// P4.6 独立核实「账户 ↔ 已核主体」归属：
+    /// - 要求目标主体已通过 `verify_principal_identity`（具备已核完整证件号与来源依据）；
+    /// - 要求填写逐账户归属来源依据（如银行开户资料/查询回单）；
+    /// - 核实后该账户方可在主体视图中按交易日折叠，原始流水不变。
+    pub fn verify_account_identity(
+        &mut self,
+        project_id: &str,
+        account_id: &str,
+        principal_id: &str,
+        basis: &str,
+        expected_rev: Option<i64>,
+    ) -> Res<AccountRecord> {
+        let basis = basis.trim();
+        if basis.is_empty() {
+            return Err("核实账户归属必须填写逐账户归属依据（如开户回单/银行证明）".into());
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_project_exists(&tx, project_id)?;
+        let (pname, pstatus, pid_type, pid_raw): (String, String, String, String) = tx
+            .query_row(
+                "SELECT name, identity_status, id_type, id_number_raw
+                 FROM principals WHERE project_id = ?1 AND id = ?2",
+                params![project_id, principal_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .ok_or_else(|| format!("主体「{principal_id}」不存在于项目「{project_id}」中"))?;
+
+        if pstatus != "verified" || pid_type.trim().is_empty() || pid_raw.trim().is_empty() {
+            return Err(format!(
+                "主体「{pname}」尚未完成证件身份核实（仅取得流水或户名不能替代证件核验），请先核实主体证件后再确认账户归属"
+            )
+            .into());
+        }
+
+        let (ledger_key, cur_pid, cur_id_status): (String, Option<String>, String) = tx
+            .query_row(
+                "SELECT ledger_key, principal_id, identity_status FROM accounts WHERE project_id = ?1 AND id = ?2",
+                params![project_id, account_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| format!("账户「{account_id}」不存在于项目「{project_id}」中"))?;
+
+        if cur_id_status == "verified" && cur_pid.as_deref() != Some(principal_id) {
+            return Err(format!(
+                "账户 {ledger_key} 已核实归属其他主体（{}），禁止直接换绑至「{pname}」绕过撤销流程！请先撤销原归属留痕后再重新核实",
+                cur_pid.as_deref().unwrap_or("")
+            )
+            .into());
+        }
+
+        let now = now_utc_string();
+        tx.execute(
+            "UPDATE accounts
+             SET principal_id = ?1,
+                 confirmed = 1,
+                 source_basis = CASE WHEN source_basis = '' THEN ?2 ELSE source_basis END,
+                 identity_status = 'verified',
+                 identity_basis = ?2,
+                 identity_verified_at = ?3,
+                 identity_revoked_at = '',
+                 identity_revoke_reason = ''
+             WHERE project_id = ?4 AND id = ?5",
+            params![principal_id, basis, now, project_id, account_id],
+        )?;
+        let new_rev = bump_revision_checked(&tx, expected_rev)?;
+        bump_project_revision(&tx, project_id)?;
+        clear_project_cache(&tx, project_id)?;
+        append_identity_history(
+            &tx,
+            project_id,
+            new_rev,
+            "account",
+            account_id,
+            "verify_account",
+            basis,
+            &format!("确认账户 {ledger_key} 归属于已核主体「{pname}」"),
+        )?;
+        mark_project_tasks_needs_refresh(
+            &tx,
+            project_id,
+            None,
+            &format!("账户 {ledger_key} 已核实归属主体「{pname}」，可按主体视图重算"),
+        )?;
+        tx.commit()?;
+
+        self.accounts_in_project(project_id)?
+            .into_iter()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| "读取刚核实的账户失败".into())
+    }
+
+    /// P4.6 撤销账户归属核实：恢复账户分列、挂起受影响的人工判断并写入身份留痕，原始流水不变。
+    pub fn revoke_account_identity(
+        &mut self,
+        project_id: &str,
+        account_id: &str,
+        reason: &str,
+        expected_rev: Option<i64>,
+    ) -> Res<usize> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err("撤销账户归属必须填写撤销理由".into());
+        }
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_project_exists(&tx, project_id)?;
+        let (ledger_key, master_account): (String, Option<String>) = tx
+            .query_row(
+                "SELECT ledger_key, master_account FROM accounts WHERE project_id = ?1 AND id = ?2",
+                params![project_id, account_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| format!("账户「{account_id}」不存在于项目「{project_id}」中"))?;
+
+        let mut affected_keys = BTreeSet::new();
+        affected_keys.insert(ledger_key.clone());
+        if let Some(m) = master_account {
+            affected_keys.insert(m);
+        }
+        {
+            let mut qc = tx.prepare(
+                "SELECT card_no FROM account_cards WHERE project_id = ?1 AND account_id = ?2",
+            )?;
+            for cn in qc
+                .query_map(params![project_id, account_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+            {
+                affected_keys.insert(cn);
+            }
+        }
+
+        let now = now_utc_string();
+        tx.execute(
+            "UPDATE accounts
+             SET principal_id = NULL,
+                 identity_status = 'revoked',
+                 identity_revoked_at = ?1,
+                 identity_revoke_reason = ?2
+             WHERE project_id = ?3 AND id = ?4",
+            params![now, reason, project_id, account_id],
+        )?;
+        let suspended = suspend_decisions_touching_keys(
+            &tx,
+            project_id,
+            &affected_keys,
+            &format!("账户 {ledger_key} 归属核实已撤销（{reason}），相关判断已挂起复核"),
+        )?;
+        let new_rev = bump_revision_checked(&tx, expected_rev)?;
+        bump_project_revision(&tx, project_id)?;
+        clear_project_cache(&tx, project_id)?;
+        append_identity_history(
+            &tx,
+            project_id,
+            new_rev,
+            "account",
+            account_id,
+            "revoke_account",
+            reason,
+            &format!("已撤销账户 {ledger_key} 归属核实（恢复分列），挂起 {suspended} 条判断"),
+        )?;
+        mark_project_tasks_needs_refresh(
+            &tx,
+            project_id,
+            None,
+            &format!("账户 {ledger_key} 归属核实已撤销，已恢复账户分列"),
+        )?;
+        tx.commit()?;
+        Ok(suspended)
+    }
+
+    pub fn identity_history_in_project(&self, project_id: &str) -> Res<Vec<IdentityHistoryEntry>> {
+        ensure_project_exists(&self.0, project_id)?;
+        let mut q = self.0.prepare(
+            "SELECT seq, project_id, revision, target_kind, target_id, action, basis, detail, created_at
+             FROM identity_history
+             WHERE project_id = ?1
+             ORDER BY seq ASC",
+        )?;
+        let rows = q.query_map([project_id], |r| {
+            Ok(IdentityHistoryEntry {
+                seq: r.get(0)?,
+                project_id: r.get(1)?,
+                revision: r.get(2)?,
+                target_kind: r.get(3)?,
+                target_id: r.get(4)?,
+                action: r.get(5)?,
+                basis: r.get(6)?,
+                detail: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn suspended_decisions_in_project(
+        &self,
+        project_id: &str,
+    ) -> Res<Vec<SuspendedDecisionRecord>> {
+        ensure_project_exists(&self.0, project_id)?;
+        let mut q = self.0.prepare(
+            "SELECT project_id, a, b, kind, reason, suspended_reason
+             FROM review_decisions
+             WHERE project_id = ?1 AND status = 'suspended'
+             ORDER BY rowid ASC",
+        )?;
+        let rows = q.query_map([project_id], |r| {
+            Ok(SuspendedDecisionRecord {
+                project_id: r.get(0)?,
+                a: r.get(1)?,
+                b: r.get(2)?,
+                kind: r.get(3)?,
+                reason: r.get(4)?,
+                suspended_reason: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// 仅卡号建账后续补全主账号（`backfill_master_account`）：
@@ -1780,16 +2457,32 @@ impl Store {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure_project_exists(&tx, project_id)?;
+        let card_no: String = tx
+            .query_row(
+                "SELECT card_no FROM account_cards WHERE project_id = ?1 AND id = ?2",
+                params![project_id, card_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or("目标卡号绑定不存在于当前项目中")?;
         let now = now_utc_string();
-        let changed = tx.execute(
+        tx.execute(
             "UPDATE account_cards
              SET status = 'revoked', revoked_at = ?1, revoke_reason = ?2
              WHERE project_id = ?3 AND id = ?4",
             params![now, reason.trim(), project_id, card_id],
         )?;
-        if changed != 1 {
-            return Err("目标卡号绑定不存在于当前项目中".into());
-        }
+        let mut keys = BTreeSet::new();
+        keys.insert(card_no.clone());
+        let suspended = suspend_decisions_touching_keys(
+            &tx,
+            project_id,
+            &keys,
+            &format!(
+                "卡号 {card_no} 归属已撤销（{}），相关跨卡判断已挂起复核",
+                reason.trim()
+            ),
+        )?;
         clear_project_cache(&tx, project_id)?;
         mark_project_tasks_needs_refresh(
             &tx,
@@ -1797,8 +2490,18 @@ impl Store {
             None,
             "已撤销卡-账归属，相关跨卡候选召回已停用",
         )?;
-        bump_revision_checked(&tx, expected_rev)?;
+        let new_rev = bump_revision_checked(&tx, expected_rev)?;
         bump_project_revision(&tx, project_id)?;
+        append_identity_history(
+            &tx,
+            project_id,
+            new_rev,
+            "card",
+            card_id,
+            "revoke_card",
+            reason,
+            &format!("已撤销卡号 {card_no} 归属，挂起 {suspended} 条跨卡判断"),
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -1808,7 +2511,9 @@ impl Store {
         let mut q = self.0.prepare(
             "SELECT id, project_id, name, kind, id_type, id_number_masked,
                     CASE WHEN id_number_raw != '' THEN 1 ELSE 0 END,
-                    phone_masked, notes, created_at
+                    phone_masked, notes,
+                    identity_status, identity_basis, identity_verified_at,
+                    identity_revoked_at, identity_revoke_reason, created_at
              FROM principals
              WHERE project_id = ?1
              ORDER BY rowid ASC",
@@ -1824,7 +2529,12 @@ impl Store {
                 has_id_number: r.get::<_, i64>(6)? != 0,
                 phone_masked: r.get(7)?,
                 notes: r.get(8)?,
-                created_at: r.get(9)?,
+                identity_status: r.get(9)?,
+                identity_basis: r.get(10)?,
+                identity_verified_at: r.get(11)?,
+                identity_revoked_at: r.get(12)?,
+                identity_revoke_reason: r.get(13)?,
+                created_at: r.get(14)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -1834,7 +2544,9 @@ impl Store {
         ensure_project_exists(&self.0, project_id)?;
         let mut q = self.0.prepare(
             "SELECT a.id, a.project_id, a.principal_id, a.ledger_key, a.master_account,
-                    a.bank_name, a.account_name, a.currency, a.source_basis, a.confirmed, a.created_at,
+                    a.bank_name, a.account_name, a.currency, a.source_basis, a.confirmed,
+                    a.identity_status, a.identity_basis, a.identity_verified_at,
+                    a.identity_revoked_at, a.identity_revoke_reason, a.created_at,
                     (SELECT count(DISTINCT o.batch) FROM obs o
                      INNER JOIN project_batches pb ON pb.batch_hash = o.batch AND pb.project_id = a.project_id
                      WHERE o.owner = a.ledger_key OR (a.master_account IS NOT NULL AND o.owner = a.master_account)) AS b_cnt,
@@ -1861,10 +2573,15 @@ impl Store {
                 currency: r.get(7)?,
                 source_basis: r.get(8)?,
                 confirmed: r.get::<_, i64>(9)? != 0,
-                created_at: r.get(10)?,
-                batch_count: r.get::<_, i64>(11)? as usize,
-                row_count: r.get::<_, i64>(12)? as usize,
-                blank_card_row_count: r.get::<_, i64>(13)? as usize,
+                identity_status: r.get(10)?,
+                identity_basis: r.get(11)?,
+                identity_verified_at: r.get(12)?,
+                identity_revoked_at: r.get(13)?,
+                identity_revoke_reason: r.get(14)?,
+                created_at: r.get(15)?,
+                batch_count: r.get::<_, i64>(16)? as usize,
+                row_count: r.get::<_, i64>(17)? as usize,
+                blank_card_row_count: r.get::<_, i64>(18)? as usize,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

@@ -22,6 +22,66 @@ pub fn mask_id_number(raw: &str) -> String {
     format!("{prefix}**********{suffix}")
 }
 
+/// P4.6 强身份证件完整性与主体类别一致性校验：
+/// - 拒绝掩码（`*` / `…` / `?` / `尾号` / 连续 `xx`）、含空白、全同字符及明显残缺证件号；
+/// - 校验自然人/机构主体类别与证件类型一致性（机构不得用居民身份证，自然人不得用统一社会信用代码）；
+/// - 身份证须为 15 位数字或 18 位（前 17 位数字 + 末位数字或 X/x）；统一社会信用代码须为 18 位 ASCII 字母数字；其他证件至少 6 位且无掩码字符。
+pub fn validate_complete_id_number(kind: &str, id_type: &str, raw: &str) -> Result<(), String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("缺少完整证件号，无法通过核验".into());
+    }
+    if s.chars().any(char::is_whitespace) {
+        return Err("证件号不得包含空白字符".into());
+    }
+    if s.contains('*')
+        || s.contains('…')
+        || s.contains("...")
+        || s.contains('?')
+        || s.contains("尾号")
+    {
+        return Err("拒绝掩码或残缺证件号：必须提供完整证件号码".into());
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("xx") {
+        return Err("拒绝含掩码片段的残缺证件号：必须提供完整证件号码".into());
+    }
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 6 {
+        return Err("证件号明显残缺（长度不足 6 位），拒绝录入或核实".into());
+    }
+    if chars.iter().all(|&c| c == chars[0]) {
+        return Err("证件号为全同占位字符，拒绝录入或核实".into());
+    }
+
+    let idt = id_type.trim();
+    let is_id_card = idt.contains("身份证");
+    let is_credit_code = idt.contains("信用代码") || idt.contains("营业执照");
+
+    if kind == "org" && is_id_card {
+        return Err("主体类别与证件类型冲突：机构主体不得使用自然人身份证".into());
+    }
+    if kind == "person" && is_credit_code {
+        return Err("主体类别与证件类型冲突：自然人主体不得使用统一社会信用代码".into());
+    }
+
+    if is_id_card {
+        let ok15 = chars.len() == 15 && chars.iter().all(|c| c.is_ascii_digit());
+        let ok18 = chars.len() == 18
+            && chars[..17].iter().all(|c| c.is_ascii_digit())
+            && (chars[17].is_ascii_digit() || chars[17] == 'X' || chars[17] == 'x');
+        if !ok15 && !ok18 {
+            return Err("居民身份证号码格式残缺或非法（须为完整 15 位或 18 位）".into());
+        }
+    } else if is_credit_code {
+        let ok18 = chars.len() == 18 && chars.iter().all(|c| c.is_ascii_alphanumeric());
+        if !ok18 {
+            return Err("统一社会信用代码格式残缺或非法（须为完整 18 位字母数字）".into());
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfirmedAccountIdentity {
     pub account_id: String,
@@ -29,6 +89,9 @@ pub struct ConfirmedAccountIdentity {
     pub master_account: Option<String>,
     pub principal_id: Option<String>,
     pub principal_name: Option<String>,
+    /// P4.6 强身份前置条件：仅当主体证件已人工核实且账户归属已核实时为 true；
+    /// 仅挂接人员或仅取得流水而缺证件时必须为 false，严禁自动按主体折叠！
+    pub principal_verified: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,8 +244,9 @@ impl IdentityContext {
         }
     }
 
-    /// 严格按交易日期查询给定账号/卡号对应的已确认主体 `(principal_id, principal_name)`，供可选按人折叠视图使用。
-    /// - 越期、已撤销或当日存在归属冲突的卡号均返回 `None`（保持原卡号节点不折叠）。
+    /// 严格按交易日期查询给定账号/卡号对应的**已核实**主体 `(principal_id, principal_name)`，供可选按人折叠视图使用。
+    /// - P4.6 强身份前置条件：仅当 `acct.principal_verified == true`（持有人证件已核且账户归属已核）才返回 `Some`；
+    /// - 越期、已撤销、仅挂接未核证或当日存在归属冲突的卡号均返回 `None`（保持原账户/卡号节点分列，绝不误折）。
     pub fn principal_for_account_on_date(
         &self,
         raw: &str,
@@ -191,6 +255,9 @@ impl IdentityContext {
         let canon = self.canonical_account_on_date(raw, stamp);
         let acct_id = canon.strip_prefix("acct:")?;
         let acct = self.accounts.get(acct_id)?;
+        if !acct.principal_verified {
+            return None;
+        }
         let pid = acct.principal_id.as_ref()?.trim();
         if pid.is_empty() {
             return None;
@@ -202,6 +269,434 @@ impl IdentityContext {
             .unwrap_or(pid);
         Some((pid.to_owned(), name.to_owned()))
     }
+}
+
+/// 判断给定账号/卡号是否为缺失、掩码、仅尾号或标识作用域不清的号码（严禁自动跨方串联）。
+pub fn classify_unlinkable_account(raw: &str) -> Option<&'static str> {
+    let s = raw.trim();
+    if s.is_empty() || s == "-" || s == "未知" || s.eq_ignore_ascii_case("unknown") {
+        return Some("缺完整账号/卡号");
+    }
+    if s.contains('*')
+        || s.contains('…')
+        || s.contains("...")
+        || s.contains("尾号")
+        || s.contains('?')
+    {
+        return Some("掩码或尾号不可自动串联");
+    }
+    // 含连续 x/X 掩码片段（如 6222xxxx1234）
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("xxx") || lower.contains("xx") && s.chars().any(|c| c.is_ascii_digit()) {
+        return Some("掩码号码不可自动串联");
+    }
+    // 纯数字且短于 8 位视为仅尾号（保留前导零的完整长卡号/账号如 0012345678901234 或合成非纯数字代码如 A/B/ACC_1 均合法）
+    if s.chars().all(|c| c.is_ascii_digit()) && s.len() < 8 {
+        return Some("仅尾号/标识作用域不清，不可自动串联");
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CounterpartyClueStatus {
+    /// 完整号码且户名一致、无冲突，但尚未取得持有人证件核实（绝不自动建成已核主体）
+    UnverifiedAccount,
+    /// 已在加密库内核实持有人证件与账户归属
+    VerifiedPrincipal,
+    /// 同号异名、开户行冲突或有效期/归属冲突，进入待核，严禁自动归并
+    ConflictPending(String),
+    /// 缺号、缺名、掩码、仅尾号或作用域不清，严禁自动跨付款方串联
+    Unlinkable(String),
+}
+
+/// P4.6 可重算的对手账户线索（基于已解析事件实时重算，绝不按显示脱敏文本分组）：
+/// - 同方重报与双边镜像按已解析事件去重；待决事件单列不混入确定额；
+/// - 逐笔按交易日核验对手身份归属，覆盖跨期换绑与单笔越期；
+/// - 严格区分「已核往来主体数」与「未核本方账户数」，并区分收款/付款/双向方向。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CounterpartyClue {
+    pub clue_key: String,
+    /// 原始完整账号/卡号（保留前导零，绝不截断或以脱敏文本作键）
+    pub account_no: String,
+    /// 原始一致户名（冲突时展示冲突双方）
+    pub account_name: String,
+    pub bank_name: String,
+    /// 本方已核实往来主体数（同一已核主体下多卡只计 1 方）
+    pub verified_party_count: usize,
+    /// 本方未核实账户数（严禁宣称“多已核主体”，>1 时须标「多账户关联待核」）
+    pub unverified_account_count: usize,
+    /// 去重后的本方往来键列表
+    pub party_keys: Vec<String>,
+    /// 已确定事件的笔数与发生额（已去重，不含待决事件）
+    pub tx_count: usize,
+    pub total_amount: i128,
+    /// 本方付款给对手（对手作为收款方）的确定笔数与金额
+    pub our_out_tx_count: usize,
+    pub our_out_amount: i128,
+    /// 本方收到对手付款（对手作为付款方）的确定笔数与金额
+    pub our_in_tx_count: usize,
+    pub our_in_amount: i128,
+    /// 待决事件单列（绝不混入确定统计）
+    pub pending_tx_count: usize,
+    pub pending_amount: i128,
+    pub first_date: String,
+    pub last_date: String,
+    pub obs_ids: Vec<String>,
+    pub event_ids: Vec<String>,
+    pub has_own_ledger: bool,
+    pub identity_verified: bool,
+    pub principal_id: Option<String>,
+    pub principal_name: Option<String>,
+    pub status: CounterpartyClueStatus,
+}
+
+impl CounterpartyClue {
+    /// 清晰区分对手在本方视角下的资金方向，绝不把收付款混称「付款方」。
+    pub fn direction_label(&self) -> &'static str {
+        match (self.our_out_tx_count > 0, self.our_in_tx_count > 0) {
+            (true, true) => "双向往来",
+            (true, false) => "收款对手(本方付)",
+            (false, true) => "付款对手(本方收)",
+            (false, false) => "待核往来",
+        }
+    }
+
+    /// 严格区分已核主体数与未核本方账户数，避免将未核账户数标为“多已核主体”。
+    pub fn party_summary(&self) -> String {
+        match (self.verified_party_count, self.unverified_account_count) {
+            (v, 0) if v > 0 => format!("{v}个已核主体"),
+            (0, u) if u > 1 => format!("{u}个未核账户(多账户关联待核)"),
+            (0, 1) => "1个未核本方账户".into(),
+            (v, u) if v > 0 && u > 0 => format!("{v}个已核主体+{u}个未核账户"),
+            _ => "0方".into(),
+        }
+    }
+}
+
+/// 便捷入口：先按当前身份上下文解析事件，再按事件去重计算对手账户线索。
+pub fn resolve_counterparty_clues(
+    rows: &[crate::Row],
+    identity_ctx: &IdentityContext,
+) -> Vec<CounterpartyClue> {
+    let events =
+        crate::resolve_events_with_identity(rows, &[], crate::MatchConfig::default(), identity_ctx);
+    resolve_counterparty_clues_from_events(&events, rows, identity_ctx)
+}
+
+/// 基于**已解析事件集合**与全量项目观察行重算外部/往来对手账户线索（P4.6 强身份前置规则）：
+/// 1. 同方跨批重报与双方已确认镜像按 `Event` 去重，每笔确定交易仅计一次；
+/// 2. 未决事件（`ev.pending == true`）单列于 `pending_tx_count / pending_amount`，绝不混入确定统计；
+/// 3. 对手归属逐笔按交易日 `ev.row.stamp` 核验：跨期换绑或存在单笔越期均判为 `ConflictPending`（待核），绝不用末日代表整组；
+/// 4. 严格区分本方已核主体数 (`verified_party_count`) 与未核本方账户数 (`unverified_account_count`)，并分列收/付方向；
+/// 5. 保留前导零，缺号/缺名/掩码/仅尾号严禁自动串联，同号异名/开户行冲突进待核。
+pub fn resolve_counterparty_clues_from_events(
+    events: &[crate::Event],
+    all_rows: &[crate::Row],
+    identity_ctx: &IdentityContext,
+) -> Vec<CounterpartyClue> {
+    let own_owners: BTreeSet<String> = all_rows
+        .iter()
+        .map(|r| r.owner.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    struct GroupAcc {
+        account_no: String,
+        names: BTreeSet<String>,
+        banks: BTreeSet<String>,
+        verified_parties: BTreeSet<String>,
+        unverified_accounts: BTreeSet<String>,
+        party_keys: BTreeSet<String>,
+        tx_count: usize,
+        total_amount: i128,
+        our_out_tx_count: usize,
+        our_out_amount: i128,
+        our_in_tx_count: usize,
+        our_in_amount: i128,
+        pending_tx_count: usize,
+        pending_amount: i128,
+        first_date: String,
+        last_date: String,
+        obs_ids: BTreeSet<String>,
+        event_ids: BTreeSet<String>,
+        /// 逐笔交易日核验得到的对手已核主体集合
+        resolved_principals: BTreeSet<(String, String)>,
+        /// 是否存在任意一笔在交易日未通过核实或越期的交易
+        has_unverified_tx: bool,
+    }
+
+    let mut groups: BTreeMap<String, GroupAcc> = BTreeMap::new();
+    let mut unlinkables: Vec<CounterpartyClue> = Vec::new();
+
+    for ev in events {
+        let day = ev.row.stamp.get(..10).unwrap_or(&ev.row.stamp).to_owned();
+        let eid = ev.stable_event_id();
+        // 对单个事件，找出所有存在本方观察的「本方侧 → 对手侧」唯一视角（同一事件对同一对手只计一次！）
+        let mut seen_sides: BTreeSet<(String, bool)> = BTreeSet::new();
+
+        for r in &ev.refs {
+            let owner = r.owner.trim();
+            let (counterparty, is_our_out) = if r.src.trim() == owner {
+                (r.dst.trim(), true)
+            } else if r.dst.trim() == owner {
+                (r.src.trim(), false)
+            } else {
+                continue;
+            };
+            // 若该事件里同方重报有多条 owner 相同的观察行，同一 (counterparty, is_our_out) 仅计一次！
+            if !seen_sides.insert((counterparty.to_owned(), is_our_out)) {
+                continue;
+            }
+
+            let cp_name = r.meta.counter_name.trim();
+            let cp_bank = r.meta.counter_bank.trim();
+
+            // 严格区分本方已核主体 vs 本方未核账户
+            let (our_verified_pid, our_unverified_key, party_key) = if let Some((pid, _)) =
+                identity_ctx.principal_for_account_on_date(owner, &ev.row.stamp)
+            {
+                (Some(pid.clone()), None, format!("prin:{pid}"))
+            } else {
+                let canon = identity_ctx.canonical_account_on_date(owner, &ev.row.stamp);
+                let uk = if canon.starts_with("acct:") {
+                    canon
+                } else {
+                    format!("raw:{owner}")
+                };
+                (None, Some(uk.clone()), uk)
+            };
+
+            let unlink_reason = classify_unlinkable_account(counterparty).or_else(|| {
+                if cp_name.is_empty() {
+                    Some("缺对手户名，不可自动串联")
+                } else {
+                    None
+                }
+            });
+
+            if let Some(reason) = unlink_reason {
+                let (vc, uc) = if our_verified_pid.is_some() {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                };
+                let (tx_c, tot_a, out_c, out_a, in_c, in_a, pend_c, pend_a) = if ev.pending {
+                    (0, 0, 0, 0, 0, 0, 1, i128::from(ev.row.amount))
+                } else if is_our_out {
+                    (
+                        1,
+                        i128::from(ev.row.amount),
+                        1,
+                        i128::from(ev.row.amount),
+                        0,
+                        0,
+                        0,
+                        0,
+                    )
+                } else {
+                    (
+                        1,
+                        i128::from(ev.row.amount),
+                        0,
+                        0,
+                        1,
+                        i128::from(ev.row.amount),
+                        0,
+                        0,
+                    )
+                };
+                unlinkables.push(CounterpartyClue {
+                    clue_key: format!("unlinked:{eid}:{counterparty}:{}", usize::from(is_our_out)),
+                    account_no: counterparty.to_owned(),
+                    account_name: cp_name.to_owned(),
+                    bank_name: cp_bank.to_owned(),
+                    verified_party_count: vc,
+                    unverified_account_count: uc,
+                    party_keys: vec![party_key],
+                    tx_count: tx_c,
+                    total_amount: tot_a,
+                    our_out_tx_count: out_c,
+                    our_out_amount: out_a,
+                    our_in_tx_count: in_c,
+                    our_in_amount: in_a,
+                    pending_tx_count: pend_c,
+                    pending_amount: pend_a,
+                    first_date: day.clone(),
+                    last_date: day.clone(),
+                    obs_ids: ev.refs.iter().map(|x| x.id.clone()).collect(),
+                    event_ids: vec![eid.clone()],
+                    has_own_ledger: own_owners.contains(counterparty),
+                    identity_verified: false,
+                    principal_id: None,
+                    principal_name: None,
+                    status: CounterpartyClueStatus::Unlinkable(reason.to_owned()),
+                });
+                continue;
+            }
+
+            let acc = groups
+                .entry(counterparty.to_owned())
+                .or_insert_with(|| GroupAcc {
+                    account_no: counterparty.to_owned(),
+                    names: BTreeSet::new(),
+                    banks: BTreeSet::new(),
+                    verified_parties: BTreeSet::new(),
+                    unverified_accounts: BTreeSet::new(),
+                    party_keys: BTreeSet::new(),
+                    tx_count: 0,
+                    total_amount: 0,
+                    our_out_tx_count: 0,
+                    our_out_amount: 0,
+                    our_in_tx_count: 0,
+                    our_in_amount: 0,
+                    pending_tx_count: 0,
+                    pending_amount: 0,
+                    first_date: day.clone(),
+                    last_date: day.clone(),
+                    obs_ids: BTreeSet::new(),
+                    event_ids: BTreeSet::new(),
+                    resolved_principals: BTreeSet::new(),
+                    has_unverified_tx: false,
+                });
+
+            // 收集同一事件下指向该对手的全部观察行的户名/开户行与证据 ID，确保重报或同号异名不漏查
+            for r_same in &ev.refs {
+                if r_same.owner.trim() == owner {
+                    let rn = r_same.meta.counter_name.trim();
+                    if !rn.is_empty() {
+                        acc.names.insert(rn.to_owned());
+                    }
+                    let rb = r_same.meta.counter_bank.trim();
+                    if !rb.is_empty() {
+                        acc.banks.insert(rb.to_owned());
+                    }
+                }
+                acc.obs_ids.insert(r_same.id.clone());
+            }
+            acc.event_ids.insert(eid.clone());
+            acc.party_keys.insert(party_key);
+
+            if ev.pending {
+                acc.pending_tx_count += 1;
+                acc.pending_amount += i128::from(ev.row.amount);
+            } else {
+                if let Some(vpid) = our_verified_pid {
+                    acc.verified_parties.insert(vpid);
+                }
+                if let Some(uak) = our_unverified_key {
+                    acc.unverified_accounts.insert(uak);
+                }
+                acc.tx_count += 1;
+                acc.total_amount += i128::from(ev.row.amount);
+                if is_our_out {
+                    acc.our_out_tx_count += 1;
+                    acc.our_out_amount += i128::from(ev.row.amount);
+                } else {
+                    acc.our_in_tx_count += 1;
+                    acc.our_in_amount += i128::from(ev.row.amount);
+                }
+            }
+
+            if day < acc.first_date {
+                acc.first_date = day.clone();
+            }
+            if day > acc.last_date {
+                acc.last_date = day.clone();
+            }
+
+            // 关键红线：逐笔按交易日核验对手身份归属（绝不用 last_date 代替整组！）
+            match identity_ctx.principal_for_account_on_date(counterparty, &ev.row.stamp) {
+                Some(pair) => {
+                    acc.resolved_principals.insert(pair);
+                }
+                None => {
+                    acc.has_unverified_tx = true;
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(groups.len() + unlinkables.len());
+    for (acct_no, acc) in groups {
+        let mut conflicts = Vec::new();
+        if acc.names.len() > 1 {
+            let ns: Vec<&str> = acc.names.iter().map(String::as_str).collect();
+            conflicts.push(format!("同号异名：{}", ns.join(" / ")));
+        }
+        if acc.banks.len() > 1 {
+            let bs: Vec<&str> = acc.banks.iter().map(String::as_str).collect();
+            conflicts.push(format!("开户行冲突：{}", bs.join(" / ")));
+        }
+        if acc.resolved_principals.len() > 1 {
+            let ps: Vec<&str> = acc
+                .resolved_principals
+                .iter()
+                .map(|(_, n)| n.as_str())
+                .collect();
+            conflicts.push(format!(
+                "跨期换绑冲突（{}），须按交易日分列核查",
+                ps.join(" / ")
+            ));
+        } else if acc.resolved_principals.len() == 1 && acc.has_unverified_tx {
+            conflicts.push("存在交易超出归属有效期或未核实，待核".into());
+        }
+
+        let has_own = own_owners.contains(&acct_no);
+        let (identity_verified, principal_id, principal_name) =
+            if conflicts.is_empty() && acc.resolved_principals.len() == 1 && !acc.has_unverified_tx
+            {
+                let (pid, pname) = acc.resolved_principals.into_iter().next().unwrap();
+                (true, Some(pid), Some(pname))
+            } else {
+                (false, None, None)
+            };
+
+        let status = if !conflicts.is_empty() {
+            CounterpartyClueStatus::ConflictPending(conflicts.join("；"))
+        } else if identity_verified {
+            CounterpartyClueStatus::VerifiedPrincipal
+        } else {
+            CounterpartyClueStatus::UnverifiedAccount
+        };
+        let account_name = acc.names.iter().cloned().collect::<Vec<_>>().join(" / ");
+        let bank_name = acc.banks.iter().cloned().collect::<Vec<_>>().join(" / ");
+
+        out.push(CounterpartyClue {
+            clue_key: format!("acct:{acct_no}"),
+            account_no: acc.account_no,
+            account_name,
+            bank_name,
+            verified_party_count: acc.verified_parties.len(),
+            unverified_account_count: acc.unverified_accounts.len(),
+            party_keys: acc.party_keys.into_iter().collect(),
+            tx_count: acc.tx_count,
+            total_amount: acc.total_amount,
+            our_out_tx_count: acc.our_out_tx_count,
+            our_out_amount: acc.our_out_amount,
+            our_in_tx_count: acc.our_in_tx_count,
+            our_in_amount: acc.our_in_amount,
+            pending_tx_count: acc.pending_tx_count,
+            pending_amount: acc.pending_amount,
+            first_date: acc.first_date,
+            last_date: acc.last_date,
+            obs_ids: acc.obs_ids.into_iter().collect(),
+            event_ids: acc.event_ids.into_iter().collect(),
+            has_own_ledger: has_own,
+            identity_verified,
+            principal_id,
+            principal_name,
+            status,
+        });
+    }
+    out.extend(unlinkables);
+    out.sort_by(|a, b| {
+        b.verified_party_count
+            .cmp(&a.verified_party_count)
+            .then_with(|| b.total_amount.cmp(&a.total_amount))
+            .then_with(|| b.pending_amount.cmp(&a.pending_amount))
+            .then_with(|| a.clue_key.cmp(&b.clue_key))
+    });
+    out
 }
 
 #[cfg(test)]
@@ -242,6 +737,7 @@ mod tests {
             master_account: Some("MASTER".into()),
             principal_id: Some("p1".into()),
             principal_name: Some("张三".into()),
+            principal_verified: true,
         };
 
         // 1. 仅 2025 有效
@@ -313,6 +809,7 @@ mod tests {
             master_account: None,
             principal_id: Some("p_zs".into()),
             principal_name: Some("张三".into()),
+            principal_verified: true,
         };
         let a2 = ConfirmedAccountIdentity {
             account_id: "acct_ls".into(),
@@ -320,6 +817,7 @@ mod tests {
             master_account: Some("MASTER_LS".into()),
             principal_id: Some("p_ls".into()),
             principal_name: Some("李四".into()),
+            principal_verified: true,
         };
 
         // 跨期换绑：2025 -> acct_zs (张三)，2026 -> acct_ls (李四)
@@ -457,5 +955,421 @@ mod tests {
             .is_empty(),
             "重叠冲突日期严禁误召回配对"
         );
+    }
+
+    /// P4.6 独立验收样例（纯 Rust 领域规则）：
+    /// - A 的两张卡分别向「张某·卡甲」付 10、20 元，B 向同名同卡付 40 元，A 另向「张某·卡乙」付 50 元；
+    /// - 验证：甲为 2 方 3 笔 70 元（身份待核）、乙独立分列 1 方 1 笔 50 元；
+    /// - 移除 B 后，A 两卡同属主体 A，甲仅 1 方不能满足两方门槛；
+    /// - 仅挂接未核证（principal_verified=false）不得折叠；核证后主体视图合并为 4 笔 120 元，账户视图仍分列；
+    /// - 掩码、仅尾号、同号异名、开户行冲突均严格拦截不得误并！
+    #[test]
+    fn p46_counterparty_clues_and_strong_identity_verification_rules() {
+        let mk =
+            |id: &str, owner: &str, dst: &str, name: &str, bank: &str, stamp: &str, amt: i64| {
+                let mut r = mk_row(id, owner, owner, dst, stamp, amt);
+                r.meta.counter_name = name.into();
+                r.meta.counter_bank = bank.into();
+                r
+            };
+        let card_j = "006222020001000001"; // 保留前导零
+        let card_y = "006222020001000002";
+
+        // 已核主体 A（含两张卡 A_C1 / A_C2）与已核主体 B
+        let base_ctx = IdentityContext::from_confirmed(
+            vec![
+                ConfirmedAccountIdentity {
+                    account_id: "acct_a".into(),
+                    ledger_key: "A_MASTER".into(),
+                    master_account: Some("A_MASTER".into()),
+                    principal_id: Some("p_a".into()),
+                    principal_name: Some("宏远联合社".into()),
+                    principal_verified: true,
+                },
+                ConfirmedAccountIdentity {
+                    account_id: "acct_b".into(),
+                    ledger_key: "B_MASTER".into(),
+                    master_account: Some("B_MASTER".into()),
+                    principal_id: Some("p_b".into()),
+                    principal_name: Some("城建公司".into()),
+                    principal_verified: true,
+                },
+            ],
+            vec![
+                ConfirmedCardBinding {
+                    account_id: "acct_a".into(),
+                    card_no: "A_C1".into(),
+                    valid_from: "2025-01-01".into(),
+                    valid_to: "2025-12-31".into(),
+                },
+                ConfirmedCardBinding {
+                    account_id: "acct_a".into(),
+                    card_no: "A_C2".into(),
+                    valid_from: "2025-01-01".into(),
+                    valid_to: "2025-12-31".into(),
+                },
+            ],
+        );
+
+        let rows_ab = vec![
+            mk(
+                "bA:1",
+                "A_C1",
+                card_j,
+                "张某",
+                "农行",
+                "2025-06-02 10:00:00",
+                1000,
+            ),
+            mk(
+                "bA:2",
+                "A_C2",
+                card_j,
+                "张某",
+                "农行",
+                "2025-06-03 10:00:00",
+                2000,
+            ),
+            mk(
+                "bB:1",
+                "B_MASTER",
+                card_j,
+                "张某",
+                "农行",
+                "2025-06-04 10:00:00",
+                4000,
+            ),
+            mk("bA:3", "A_C1", card_y, "张某", "建行", "2025-06-05", 5000),
+        ];
+
+        let clues = resolve_counterparty_clues(&rows_ab, &base_ctx);
+        let clue_j = clues.iter().find(|c| c.account_no == card_j).unwrap();
+        let clue_y = clues.iter().find(|c| c.account_no == card_y).unwrap();
+        assert_eq!(clue_j.account_no, card_j, "必须保留前导零");
+        assert_eq!(
+            clue_j.verified_party_count, 2,
+            "A两卡只计1个已核主体 + B计1个已核主体 = 2方"
+        );
+        assert_eq!(clue_j.unverified_account_count, 0);
+        assert_eq!(clue_j.tx_count, 3);
+        assert_eq!(clue_j.our_out_tx_count, 3);
+        assert_eq!(clue_j.our_in_tx_count, 0);
+        assert_eq!(clue_j.direction_label(), "收款对手(本方付)");
+        assert_eq!(clue_j.total_amount, 7000);
+        assert!(!clue_j.identity_verified);
+        assert_eq!(clue_j.status, CounterpartyClueStatus::UnverifiedAccount);
+        assert_eq!(clue_y.verified_party_count, 1, "同名不同卡必须分列");
+        assert_eq!(clue_y.tx_count, 1);
+        assert_eq!(clue_y.total_amount, 5000);
+
+        // 移除 B 后，A 两卡不得让甲满足两方门槛！
+        let rows_only_a: Vec<_> = rows_ab
+            .iter()
+            .filter(|r| r.owner != "B_MASTER")
+            .cloned()
+            .collect();
+        let clues_a = resolve_counterparty_clues(&rows_only_a, &base_ctx);
+        let clue_j_a = clues_a.iter().find(|c| c.account_no == card_j).unwrap();
+        assert_eq!(
+            clue_j_a.verified_party_count, 1,
+            "移除B后A两卡只计1方，不能满足2方门槛"
+        );
+
+        // 仅挂接人员但 principal_verified=false（未核证件）绝不允许按主体折叠
+        let unverified_zhang_ctx = IdentityContext::from_confirmed(
+            vec![
+                ConfirmedAccountIdentity {
+                    account_id: "acct_j".into(),
+                    ledger_key: card_j.into(),
+                    master_account: Some(card_j.into()),
+                    principal_id: Some("p_z".into()),
+                    principal_name: Some("张某".into()),
+                    principal_verified: false,
+                },
+                ConfirmedAccountIdentity {
+                    account_id: "acct_y".into(),
+                    ledger_key: card_y.into(),
+                    master_account: Some(card_y.into()),
+                    principal_id: Some("p_z".into()),
+                    principal_name: Some("张某".into()),
+                    principal_verified: false,
+                },
+            ],
+            vec![],
+        );
+        assert_eq!(
+            unverified_zhang_ctx.principal_for_account_on_date(card_j, "2025-06-05"),
+            None,
+            "未核实证件不得允许按主体折叠"
+        );
+
+        // 反例：掩码、仅尾号、缺名、同号异名、开户行冲突均不可误并
+        let bad_rows = vec![
+            mk(
+                "x:1",
+                "A_C1",
+                "6222****0001",
+                "张某",
+                "农行",
+                "2025-06-01",
+                100,
+            ),
+            mk(
+                "x:2",
+                "B_MASTER",
+                "6222****0001",
+                "张某",
+                "农行",
+                "2025-06-02",
+                200,
+            ),
+            mk("x:3", "A_C1", "0001", "张某", "农行", "2025-06-03", 300),
+            mk(
+                "x:4",
+                "A_C1",
+                "6222020001000099",
+                "张某",
+                "农行",
+                "2025-06-04",
+                400,
+            ),
+            mk(
+                "x:5",
+                "B_MASTER",
+                "6222020001000099",
+                "李某",
+                "农行",
+                "2025-06-05",
+                500,
+            ),
+            mk(
+                "x:6",
+                "A_C1",
+                "6222020001000088",
+                "王某",
+                "农行",
+                "2025-06-06",
+                600,
+            ),
+            mk(
+                "x:7",
+                "B_MASTER",
+                "6222020001000088",
+                "王某",
+                "建行",
+                "2025-06-07",
+                700,
+            ),
+        ];
+        let bad_clues = resolve_counterparty_clues(&bad_rows, &base_ctx);
+        // 两条掩码绝不能合并成一条（各自 Unlinkable）
+        let masked_entries: Vec<_> = bad_clues
+            .iter()
+            .filter(|c| c.account_no == "6222****0001")
+            .collect();
+        assert_eq!(masked_entries.len(), 2);
+        assert!(masked_entries
+            .iter()
+            .all(|c| matches!(c.status, CounterpartyClueStatus::Unlinkable(_))));
+        // 仅尾号 0001 必须 Unlinkable
+        let tail = bad_clues.iter().find(|c| c.account_no == "0001").unwrap();
+        assert!(matches!(tail.status, CounterpartyClueStatus::Unlinkable(_)));
+        // 同号异名必须 ConflictPending
+        let diff_name = bad_clues
+            .iter()
+            .find(|c| c.account_no == "6222020001000099")
+            .unwrap();
+        assert!(matches!(
+            diff_name.status,
+            CounterpartyClueStatus::ConflictPending(ref s) if s.contains("同号异名")
+        ));
+        // 开户行冲突必须 ConflictPending
+        let diff_bank = bad_clues
+            .iter()
+            .find(|c| c.account_no == "6222020001000088")
+            .unwrap();
+        assert!(matches!(
+            diff_bank.status,
+            CounterpartyClueStatus::ConflictPending(ref s) if s.contains("开户行冲突")
+        ));
+    }
+
+    /// P4.6 独立复核反例：
+    /// 1. 跨期换绑（2025 属张三、2026 属李四）与单笔越期（2024 越期 + 2025 有效）严禁用 last_date 认定整组归属；
+    /// 2. 同方跨批重报已确认按事件去重仅计 1 笔，待决事件单列不计入确定统计；
+    /// 3. 未核本方账户数不标为已核主体数，收款与付款方向分开统计绝不混称付款方。
+    #[test]
+    fn p46_audit_clue_per_tx_date_rebind_expiry_dedup_pending_and_direction() {
+        let mk_out = |id: &str, owner: &str, dst: &str, name: &str, stamp: &str, amt: i64| {
+            let mut r = mk_row(id, owner, owner, dst, stamp, amt);
+            r.meta.counter_name = name.into();
+            r
+        };
+        let mk_in = |id: &str, owner: &str, src: &str, name: &str, stamp: &str, amt: i64| {
+            let mut r = mk_row(id, owner, src, owner, stamp, amt);
+            r.meta.counter_name = name.into();
+            r
+        };
+
+        let card_rebind = "6222020009000001";
+        let card_partial = "6222020009000002";
+
+        let ctx = IdentityContext::from_confirmed(
+            vec![
+                ConfirmedAccountIdentity {
+                    account_id: "acct_zs".into(),
+                    ledger_key: "M_ZS".into(),
+                    master_account: Some("M_ZS".into()),
+                    principal_id: Some("p_zs".into()),
+                    principal_name: Some("张三".into()),
+                    principal_verified: true,
+                },
+                ConfirmedAccountIdentity {
+                    account_id: "acct_ls".into(),
+                    ledger_key: "M_LS".into(),
+                    master_account: Some("M_LS".into()),
+                    principal_id: Some("p_ls".into()),
+                    principal_name: Some("李四".into()),
+                    principal_verified: true,
+                },
+            ],
+            vec![
+                // 跨期换绑：2025 张三 -> 2026 李四
+                ConfirmedCardBinding {
+                    account_id: "acct_zs".into(),
+                    card_no: card_rebind.into(),
+                    valid_from: "2025-01-01".into(),
+                    valid_to: "2025-12-31".into(),
+                },
+                ConfirmedCardBinding {
+                    account_id: "acct_ls".into(),
+                    card_no: card_rebind.into(),
+                    valid_from: "2026-01-01".into(),
+                    valid_to: "2026-12-31".into(),
+                },
+                // 仅 2025 有效（2024 交易越期）
+                ConfirmedCardBinding {
+                    account_id: "acct_zs".into(),
+                    card_no: card_partial.into(),
+                    valid_from: "2025-01-01".into(),
+                    valid_to: "2025-12-31".into(),
+                },
+            ],
+        );
+
+        // 1. 跨期换绑与单笔越期：尽管 last_date 都在有效期内，整组绝不能认定为已核主体！
+        let rows_dates = vec![
+            mk_out(
+                "u1:1",
+                "OWN_UNVER1",
+                card_rebind,
+                "持卡人",
+                "2025-06-01 10:00:00",
+                1000,
+            ),
+            mk_in(
+                "u2:1",
+                "OWN_UNVER2",
+                card_rebind,
+                "持卡人",
+                "2026-06-01 10:00:00",
+                2000,
+            ),
+            mk_out(
+                "u1:2",
+                "OWN_UNVER1",
+                card_partial,
+                "张三",
+                "2024-06-01 10:00:00",
+                3000,
+            ),
+            mk_out(
+                "u1:3",
+                "OWN_UNVER1",
+                card_partial,
+                "张三",
+                "2025-06-01 10:00:00",
+                4000,
+            ),
+        ];
+        let clues = resolve_counterparty_clues(&rows_dates, &ctx);
+        let c_reb = clues.iter().find(|c| c.account_no == card_rebind).unwrap();
+        assert!(
+            !c_reb.identity_verified,
+            "跨期换绑绝不得用 last_date 认定整组已核"
+        );
+        assert!(matches!(
+            c_reb.status,
+            CounterpartyClueStatus::ConflictPending(ref s) if s.contains("跨期换绑冲突")
+        ));
+        // 未核本方账户数绝不标为已核主体数，且收/付方向严格分列
+        assert_eq!(c_reb.verified_party_count, 0);
+        assert_eq!(c_reb.unverified_account_count, 2);
+        assert!(c_reb.party_summary().contains("多账户关联待核"));
+        assert_eq!(c_reb.our_out_tx_count, 1);
+        assert_eq!(c_reb.our_out_amount, 1000);
+        assert_eq!(c_reb.our_in_tx_count, 1);
+        assert_eq!(c_reb.our_in_amount, 2000);
+        assert_eq!(c_reb.direction_label(), "双向往来");
+
+        let c_part = clues.iter().find(|c| c.account_no == card_partial).unwrap();
+        assert!(
+            !c_part.identity_verified,
+            "含一笔越期交易绝不得用 last_date 认定整组已核"
+        );
+        assert!(matches!(
+            c_part.status,
+            CounterpartyClueStatus::ConflictPending(ref s) if s.contains("超出归属有效期")
+        ));
+
+        // 2. 同方跨批重报：未确认时单列待决不计入确定统计；确认后去重仅计 1 笔 5000！
+        let dup_rows = vec![
+            mk_out(
+                "b1:1",
+                "OWN_A",
+                "6222020009000099",
+                "王某",
+                "2025-06-10 10:00:00",
+                5000,
+            ),
+            mk_out(
+                "b2:1",
+                "OWN_A",
+                "6222020009000099",
+                "王某",
+                "2025-06-10 10:00:00",
+                5000,
+            ),
+        ];
+        // 未确认：两条均待决，确定笔数/发生额必须为 0，待决单列
+        let evs_pending =
+            resolve_events_with_identity(&dup_rows, &[], MatchConfig::default(), &ctx);
+        let clues_pending = resolve_counterparty_clues_from_events(&evs_pending, &dup_rows, &ctx);
+        let cp_p = clues_pending
+            .iter()
+            .find(|c| c.account_no == "6222020009000099")
+            .unwrap();
+        assert_eq!(cp_p.tx_count, 0, "未决同方重报绝不可计入确定笔数");
+        assert_eq!(cp_p.total_amount, 0);
+        assert_eq!(cp_p.pending_tx_count, 2);
+        assert_eq!(cp_p.pending_amount, 10_000);
+
+        // 人工确认同方重报后：事件去重，确定笔数 = 1，金额 = 5000，待决 = 0
+        let dec = crate::Decision {
+            a: "b1:1".into(),
+            b: "b2:1".into(),
+            kind: crate::ReviewKind::Confirmed,
+            reason: "跨批重报确认".into(),
+        };
+        let evs_conf =
+            resolve_events_with_identity(&dup_rows, &[dec], MatchConfig::default(), &ctx);
+        let clues_conf = resolve_counterparty_clues_from_events(&evs_conf, &dup_rows, &ctx);
+        let cp_c = clues_conf
+            .iter()
+            .find(|c| c.account_no == "6222020009000099")
+            .unwrap();
+        assert_eq!(cp_c.tx_count, 1, "已确认同方重报必须去重仅计 1 笔");
+        assert_eq!(cp_c.total_amount, 5000);
+        assert_eq!(cp_c.pending_tx_count, 0);
     }
 }

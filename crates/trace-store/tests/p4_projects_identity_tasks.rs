@@ -119,12 +119,12 @@ fn write_standard_xlsx(
 fn p4_1_empty_v1_v2_migration_rollback_reopen_and_old_tasks_preserved() {
     let key = "p4-mig-synthetic-key";
 
-    // 1. 空库直接初始化 v3
-    let empty_db = temp_path("empty-v3", "db");
+    // 1. 空库直接初始化 v4
+    let empty_db = temp_path("empty-v4", "db");
     {
         let st = Store::create_new(empty_db.to_str().unwrap(), key).unwrap();
         assert_eq!(st.schema_version().unwrap(), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(SCHEMA_VERSION, 4);
         st.verify_integrity().unwrap();
         let projs = st.projects().unwrap();
         assert_eq!(projs.len(), 1);
@@ -181,10 +181,10 @@ fn p4_1_empty_v1_v2_migration_rollback_reopen_and_old_tasks_preserved() {
         assert_eq!(has_projects, 0, "回滚后不得残留 projects 表");
         conn.execute("DROP TRIGGER fail_v3_mig", []).unwrap();
     }
-    // 清除故障后重开：原子迁移至 v3，旧批次、旧配对、旧任务、旧运行全部保留且可重跑
+    // 清除故障后重开：原子迁移至 v4，旧批次、旧配对、旧任务、旧运行全部保留且可重跑
     {
         let mut st = Store::open_existing(v1_db.to_str().unwrap(), key).unwrap();
-        assert_eq!(st.schema_version().unwrap(), 3);
+        assert_eq!(st.schema_version().unwrap(), 4);
         st.verify_integrity().unwrap();
         assert_eq!(st.batches().unwrap().len(), 2);
         assert_eq!(st.decisions().unwrap().len(), 1);
@@ -240,7 +240,7 @@ fn p4_1_empty_v1_v2_migration_rollback_reopen_and_old_tasks_preserved() {
     }
     {
         let mut st = Store::open_existing(v2_db.to_str().unwrap(), key).unwrap();
-        assert_eq!(st.schema_version().unwrap(), 3);
+        assert_eq!(st.schema_version().unwrap(), 4);
         st.verify_integrity().unwrap();
         let tasks = st.tasks().unwrap();
         assert_eq!(tasks.len(), 1);
@@ -692,7 +692,7 @@ fn p4_3_personnel_four_tier_privacy_id_confirm_card_validity_backfill_blank_filt
         )
         .unwrap();
     assert_eq!(acct_abc.master_account, None);
-    let _acct_ccb = st
+    let acct_ccb = st
         .register_account(
             DEFAULT_PROJECT_ID,
             "ACC_ZS_CCB",
@@ -774,7 +774,7 @@ fn p4_3_personnel_four_tier_privacy_id_confirm_card_validity_backfill_blank_filt
     assert!(st.candidates().unwrap().is_empty());
     assert_eq!(st.rows().unwrap(), obs_before);
 
-    // 重新确认卡并测试可选「按人折叠」视图（不修改原行）
+    // 重新确认卡：P4.6 强身份规则下，未人工核实主体证件与账户归属前不得按主体折叠；核实后方可折叠（仍不改原行）
     st.confirm_card(DEFAULT_PROJECT_ID, &card_rec.id, None)
         .unwrap();
     st.decide(
@@ -785,6 +785,48 @@ fn p4_3_personnel_four_tier_privacy_id_confirm_card_validity_backfill_blank_filt
     )
     .unwrap();
     let evs = st.view().unwrap();
+    let id_ctx_unverified = st.identity_context_in_project(DEFAULT_PROJECT_ID).unwrap();
+    let unverified_fold = project_three_tier_with_identity(
+        &evs,
+        None,
+        &GraphFilter {
+            fold_by_principal: true,
+            ..GraphFilter::default()
+        },
+        &BTreeSet::new(),
+        &id_ctx_unverified,
+    );
+    assert!(
+        !unverified_fold.visible_nodes.contains("张三[主体]"),
+        "P4.6红线：未完成独立证件身份核实前，即使已挂接人员也绝不得折叠成主体节点"
+    );
+
+    // 显式核实主体证件与两账户归属后再测试可选「按人折叠」视图（仍不修改任何原行）
+    st.verify_principal_identity(
+        DEFAULT_PROJECT_ID,
+        &p_zs.id,
+        "身份证",
+        None,
+        "银行开户底档核验",
+        None,
+    )
+    .unwrap();
+    st.verify_account_identity(
+        DEFAULT_PROJECT_ID,
+        &acct_abc.id,
+        &p_zs.id,
+        "农行开户资料确认",
+        None,
+    )
+    .unwrap();
+    st.verify_account_identity(
+        DEFAULT_PROJECT_ID,
+        &acct_ccb.id,
+        &p_zs.id,
+        "建行开户资料确认",
+        None,
+    )
+    .unwrap();
     let id_ctx = st.identity_context_in_project(DEFAULT_PROJECT_ID).unwrap();
     let fold_proj = project_three_tier_with_identity(
         &evs,
@@ -798,8 +840,8 @@ fn p4_3_personnel_four_tier_privacy_id_confirm_card_validity_backfill_blank_filt
     );
     assert!(fold_proj.visible_nodes.contains("张三[主体]"));
     let folded_edge = &fold_proj.visible_edges[&("ACC_JIA".into(), "张三[主体]".into())];
-    // 500 元（农行已核双边）+ 300 元（建行）= 800 元 2 笔折叠于「ACC_JIA -> 张三[主体]」（越期 600 元主号同样归于张三主号）
     assert!(folded_edge.count() >= 2);
+    assert_eq!(st.rows().unwrap(), obs_before);
 
     // 10. 关键安全验证：关闭加密库后扫描磁盘原始字节，绝不含明文证件号！
     drop(st);

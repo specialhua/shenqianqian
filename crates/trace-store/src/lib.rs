@@ -10,17 +10,17 @@ use p4_ops::{
     prune_derived_canvas_and_task_state_in_project,
 };
 pub use p4_types::{
-    AccountCardRecord, AccountRecord, BatchImpactPreview, IdentityMatchHint, ImportIdentityCheck,
-    ImportIdentityMergeSpec, LocalBatchCatalogEntry, PrincipalAggregate, PrincipalRecord,
-    ProjectBatchRef, ProjectRecord, TaskCanvasState, TaskImpactReport, TaskRecord, TaskRunRecord,
-    TaskRunResult,
+    AccountCardRecord, AccountRecord, BatchImpactPreview, IdentityHistoryEntry, IdentityMatchHint,
+    ImportIdentityCheck, ImportIdentityMergeSpec, LocalBatchCatalogEntry, PrincipalAggregate,
+    PrincipalRecord, ProjectBatchRef, ProjectRecord, SuspendedDecisionRecord, TaskCanvasState,
+    TaskImpactReport, TaskRecord, TaskRunRecord, TaskRunResult,
 };
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
 };
 use schema::{
-    create_v3_schema, decode_string_list_json, encode_string_list_json, gen_uid,
-    infer_time_precision, migrate_to_v3, now_utc_string,
+    create_v4_schema, decode_string_list_json, encode_string_list_json, gen_uid,
+    infer_time_precision, migrate_to_v4, now_utc_string,
 };
 pub use schema::{DEFAULT_PROJECT_ID, DEFAULT_PROJECT_NAME, DEFAULT_RULE_VERSION, SCHEMA_VERSION};
 use std::collections::BTreeSet;
@@ -50,6 +50,9 @@ pub struct BatchRecord {
     pub row_count: usize,
     pub origin_project_id: String,
     pub acquired_at: String,
+    pub period_summary: String,
+    pub source_filename: String,
+    pub quality_summary: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,7 +172,7 @@ pub(crate) fn read_rows_for_project_filtered(
     }
 }
 
-/// SQL 查询层严格隔离读取指定项目的复核决定（仅包含两端均位于该项目已引用批次中的决定）。
+/// SQL 查询层严格隔离读取指定项目的有效复核决定（仅含两端均在本项目已引用批次且未被挂起的决定）。
 pub(crate) fn read_decisions_for_project(
     conn: &Connection,
     project_id: &str,
@@ -183,7 +186,7 @@ pub(crate) fn read_decisions_for_project(
          INNER JOIN project_batches pba ON pba.batch_hash = oa.batch AND pba.project_id = d.project_id
          INNER JOIN obs ob ON ob.id = d.b
          INNER JOIN project_batches pbb ON pbb.batch_hash = ob.batch AND pbb.project_id = d.project_id
-         WHERE d.project_id = ?1
+         WHERE d.project_id = ?1 AND d.status = 'active'
          ORDER BY d.rowid ASC",
     )?;
     for item in q.query_map([project_id], |r| {
@@ -204,14 +207,22 @@ pub(crate) fn read_decisions_for_project(
     Ok(out)
 }
 
-/// SQL 查询层严格隔离读取指定项目的已确认身份关系（待确认/已撤销卡绝不进入召回上下文）。
+/// SQL 查询层严格隔离读取指定项目的已确认身份关系：
+/// - 待确认/已撤销卡绝不进入召回上下文；
+/// - P4.6 强身份前置条件：仅当主体与账户均显式 `identity_status = 'verified'` 且加密库内存在完整证件类型与号码时，
+///   `principal_verified` 才为 `true`，否则严禁按主体跨账户折叠！
 pub(crate) fn read_identity_context_for_project(
     conn: &Connection,
     project_id: &str,
 ) -> Res<IdentityContext> {
     let accounts: Vec<ConfirmedAccountIdentity> = {
         let mut q = conn.prepare(
-            "SELECT a.id, a.ledger_key, a.master_account, a.principal_id, p.name
+            "SELECT a.id, a.ledger_key, a.master_account, a.principal_id, p.name,
+                    CASE WHEN a.identity_status = 'verified'
+                          AND p.identity_status = 'verified'
+                          AND trim(COALESCE(p.id_type, '')) != ''
+                          AND trim(COALESCE(p.id_number_raw, '')) != ''
+                         THEN 1 ELSE 0 END AS prin_verified
              FROM accounts a
              LEFT JOIN principals p ON p.id = a.principal_id AND p.project_id = a.project_id
              WHERE a.project_id = ?1 AND a.confirmed = 1
@@ -224,6 +235,7 @@ pub(crate) fn read_identity_context_for_project(
                 master_account: r.get(2)?,
                 principal_id: r.get(3)?,
                 principal_name: r.get(4)?,
+                principal_verified: r.get::<_, i64>(5)? != 0,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -319,7 +331,7 @@ impl Store {
             }
             Self::configure_pragmas(&db)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            create_v3_schema(&tx)?;
+            create_v4_schema(&tx)?;
             tx.commit()?;
             return Ok(Self(db));
         }
@@ -338,10 +350,10 @@ impl Store {
 
         Self::configure_pragmas(&db)?;
         if db_ver < SCHEMA_VERSION {
-            migrate_to_v3(&mut db, db_ver)?;
+            migrate_to_v4(&mut db, db_ver)?;
         } else {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            create_v3_schema(&tx)?;
+            create_v4_schema(&tx)?;
             tx.commit()?;
         }
 
@@ -472,12 +484,14 @@ impl Store {
             "SELECT b.hash, b.file_hash, b.source_hash, b.sheet_name, b.mapping_version,
                     b.rules_version, b.rules_digest, b.reconciled_summary, b.meta,
                     COALESCE(min(o.owner), ''), count(o.id),
-                    b.origin_project_id, b.acquired_at
+                    b.origin_project_id, b.acquired_at,
+                    b.period_summary, b.source_filename, b.quality_summary
              FROM batch b
              LEFT JOIN obs o ON o.batch = b.hash
              GROUP BY b.hash, b.file_hash, b.source_hash, b.sheet_name, b.mapping_version,
                       b.rules_version, b.rules_digest, b.reconciled_summary, b.meta,
-                      b.origin_project_id, b.acquired_at
+                      b.origin_project_id, b.acquired_at,
+                      b.period_summary, b.source_filename, b.quality_summary
              ORDER BY b.rowid ASC",
         )?;
         let rows = q.query_map([], |r| {
@@ -495,6 +509,9 @@ impl Store {
                 row_count: r.get::<_, i64>(10)? as usize,
                 origin_project_id: r.get(11)?,
                 acquired_at: r.get(12)?,
+                period_summary: r.get(13)?,
+                source_filename: r.get(14)?,
+                quality_summary: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -507,14 +524,16 @@ impl Store {
             "SELECT b.hash, b.file_hash, b.source_hash, b.sheet_name, b.mapping_version,
                     b.rules_version, b.rules_digest, b.reconciled_summary, b.meta,
                     COALESCE(min(o.owner), ''), count(o.id),
-                    b.origin_project_id, b.acquired_at
+                    b.origin_project_id, b.acquired_at,
+                    b.period_summary, b.source_filename, b.quality_summary
              FROM batch b
              INNER JOIN project_batches pb ON pb.batch_hash = b.hash
              LEFT JOIN obs o ON o.batch = b.hash
              WHERE pb.project_id = ?1
              GROUP BY b.hash, b.file_hash, b.source_hash, b.sheet_name, b.mapping_version,
                       b.rules_version, b.rules_digest, b.reconciled_summary, b.meta,
-                      b.origin_project_id, b.acquired_at
+                      b.origin_project_id, b.acquired_at,
+                      b.period_summary, b.source_filename, b.quality_summary
              ORDER BY pb.rowid ASC",
         )?;
         let rows = q.query_map([project_id], |r| {
@@ -532,6 +551,9 @@ impl Store {
                 row_count: r.get::<_, i64>(10)? as usize,
                 origin_project_id: r.get(11)?,
                 acquired_at: r.get(12)?,
+                period_summary: r.get(13)?,
+                source_filename: r.get(14)?,
+                quality_summary: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -694,12 +716,36 @@ impl Store {
         } else {
             b.summary.declared_period.clone()
         };
+        let source_filename = if !b.source_filename.trim().is_empty() {
+            b.source_filename.trim().to_owned()
+        } else {
+            b.rows
+                .first()
+                .map(|r| {
+                    if !r.meta.source_id.trim().is_empty() {
+                        r.meta.source_id.trim().to_owned()
+                    } else {
+                        b.sheet_name.clone()
+                    }
+                })
+                .unwrap_or_else(|| b.sheet_name.clone())
+        };
+        let quality_summary = if b.quarantined.is_empty() {
+            if b.summary.reconciled_days.is_empty() {
+                "有效通过".to_owned()
+            } else {
+                format!("通过(余额链{}日)", b.summary.reconciled_days.len())
+            }
+        } else {
+            format!("有效{} / 隔离{}行", b.rows.len(), b.quarantined.len())
+        };
         tx.execute(
             "INSERT INTO batch(
                 hash,meta,file_hash,source_hash,sheet_name,mapping_version,
                 rules_version,rules_digest,reconciled_summary,object_uid,
-                origin_project_id,acquired_at,owner_hint,period_summary,row_count_hint
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                origin_project_id,acquired_at,owner_hint,period_summary,row_count_hint,
+                source_filename,quality_summary
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
             params![
                 b.hash,
                 b.meta,
@@ -715,7 +761,9 @@ impl Store {
                 now,
                 b.summary.owner,
                 period_summary,
-                b.rows.len() as i64
+                b.rows.len() as i64,
+                source_filename,
+                quality_summary
             ],
         )?;
         let ref_purpose = if purpose.trim().is_empty() {
@@ -1235,7 +1283,8 @@ impl Store {
         let reason = reason.trim();
 
         tx.execute(
-            "INSERT OR REPLACE INTO review_decisions(project_id,a,b,kind,reason) VALUES(?1,?2,?3,?4,?5)",
+            "INSERT OR REPLACE INTO review_decisions(project_id,a,b,kind,reason,status,suspended_reason)
+             VALUES(?1,?2,?3,?4,?5,'active','')",
             params![project_id, ka, kb, kind.as_str(), reason],
         )?;
 

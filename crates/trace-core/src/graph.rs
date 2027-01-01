@@ -1283,6 +1283,7 @@ mod tests {
                     master_account: Some("ACC_ABC".into()),
                     principal_id: Some("p_zs".into()),
                     principal_name: Some("张三".into()),
+                    principal_verified: true,
                 },
                 crate::ConfirmedAccountIdentity {
                     account_id: "a2".into(),
@@ -1290,6 +1291,7 @@ mod tests {
                     master_account: Some("ACC_CCB".into()),
                     principal_id: Some("p_zs".into()),
                     principal_name: Some("张三".into()),
+                    principal_verified: true,
                 },
             ],
             vec![],

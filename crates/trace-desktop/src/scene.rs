@@ -76,7 +76,7 @@ impl Viewport {
         (sw / z, sh / z)
     }
 
-    /// 自动居中并适配全部可见节点与连线（单屏以内保持 1.0 清晰度，超宽时自动缩小）。
+    /// 自动居中并适配全部可见节点、连线与屏幕固定像素宽度的边标签（单屏以内保持 1.0 清晰度，超宽时自动缩小，确保零裁切）。
     pub fn fit_scene(&mut self, scene: &GraphScene) {
         if scene.nodes.is_empty() {
             self.zoom = 1.0;
@@ -84,43 +84,55 @@ impl Viewport {
             self.pan_y = 0.0;
             return;
         }
-        let mut min_x = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-
-        for n in &scene.nodes {
-            min_x = min_x.min(n.wx - n.w * 0.5);
-            max_x = max_x.max(n.wx + n.w * 0.5);
-            min_y = min_y.min(n.wy - n.h * 0.5);
-            max_y = max_y.max(n.wy + n.h * 0.5);
-        }
-        for e in &scene.edges {
-            let hw = e.screen_label_w * 0.5 / self.zoom.max(0.35);
-            let hh = e.screen_label_h * 0.5 / self.zoom.max(0.35);
-            min_x = min_x.min(e.label_cx - hw);
-            max_x = max_x.max(e.label_cx + hw);
-            min_y = min_y.min(e.label_cy - hh);
-            max_y = max_y.max(e.label_cy + hh);
-            for &(px, py) in &e.points {
-                min_x = min_x.min(px);
-                max_x = max_x.max(px);
-                min_y = min_y.min(py);
-                max_y = max_y.max(py);
-            }
-        }
-
-        let pad = 32.0_f32;
-        let span_x = (max_x - min_x).max(1.0);
-        let span_y = (max_y - min_y).max(1.0);
+        let pad = 24.0_f32;
         let avail_w = (self.width as f32 - pad * 2.0).max(80.0);
         let avail_h = (self.height as f32 - pad * 2.0).max(80.0);
-        let z = (avail_w / span_x).min(avail_h / span_y).clamp(0.35, 1.0);
-        self.zoom = z;
-        let cx = (min_x + max_x) * 0.5;
-        let cy = (min_y + max_y) * 0.5;
-        self.pan_x = self.width as f32 * 0.5 - cx * z;
-        self.pan_y = self.height as f32 * 0.5 - cy * z;
+
+        // 先按节点与连线折点求初值缩放，再迭代两次纳入固定屏幕宽度的边标签与最小节点屏幕尺寸，
+        // 避免缩放降低后固定像素宽的边标签从右侧或底部溢出画布。
+        let mut z = 1.0_f32;
+        for _ in 0..3 {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+
+            for n in &scene.nodes {
+                let sw = (n.w * z).max(MIN_NODE_SCREEN_W) / z;
+                let sh = (n.h * z).max(MIN_NODE_SCREEN_H) / z;
+                min_x = min_x.min(n.wx - sw * 0.5);
+                max_x = max_x.max(n.wx + sw * 0.5);
+                min_y = min_y.min(n.wy - sh * 0.5);
+                max_y = max_y.max(n.wy + sh * 0.5);
+            }
+            for e in &scene.edges {
+                let hw = e.screen_label_w * 0.5 / z;
+                let hh = e.screen_label_h * 0.5 / z;
+                min_x = min_x.min(e.label_cx - hw);
+                max_x = max_x.max(e.label_cx + hw);
+                min_y = min_y.min(e.label_cy - hh);
+                max_y = max_y.max(e.label_cy + hh);
+                for &(px, py) in &e.points {
+                    min_x = min_x.min(px);
+                    max_x = max_x.max(px);
+                    min_y = min_y.min(py);
+                    max_y = max_y.max(py);
+                }
+            }
+
+            let span_x = (max_x - min_x).max(1.0);
+            let span_y = (max_y - min_y).max(1.0);
+            let next_z = (avail_w / span_x).min(avail_h / span_y).clamp(0.35, 1.0);
+            let cx = (min_x + max_x) * 0.5;
+            let cy = (min_y + max_y) * 0.5;
+            self.zoom = next_z;
+            self.pan_x = self.width as f32 * 0.5 - cx * next_z;
+            self.pan_y = self.height as f32 * 0.5 - cy * next_z;
+            if (next_z - z).abs() < 1e-3 {
+                break;
+            }
+            z = next_z;
+        }
     }
 }
 
